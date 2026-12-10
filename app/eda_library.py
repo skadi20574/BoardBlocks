@@ -102,17 +102,53 @@ def _family(mpn: str) -> str:
     return m.group(1) if m else (mpn or "").upper()[:6]
 
 
+def _terms(mpn: str, lcsc: str) -> list[str]:
+    if lcsc:
+        return [lcsc]
+    out: list[str] = []
+    for term in (mpn, _family(mpn)):
+        text = (term or "").strip()
+        if text and text not in out:
+            out.append(text)
+    m = re.search(r"\d{3,}", mpn or "")
+    if m and m.group(0) not in out:
+        out.append(m.group(0))
+    return out[:4]
+
+
 def _normalize(rows: list[dict[str, Any]], mpn: str, lcsc: str) -> dict[str, Any]:
     target = (mpn or "").lower()
     family = _family(mpn)
+    numeric = re.search(r"\d{3,}", mpn or "")
     exact = []
     alternatives = []
+    seen: set[tuple[str, str]] = set()
     for row in rows:
         name = str(row.get("name") or "")
         sid = str(row.get("supplierId") or "")
+        package = str(row.get("package") or "")
+        desc = str(row.get("description") or "")
+        key = (sid, name)
+        if key in seen:
+            continue
         if (lcsc and sid.upper() == lcsc.upper()) or (target and target in name.lower()):
+            seen.add(key)
             exact.append(row)
         elif family and family in name.upper():
+            seen.add(key)
+            alternatives.append(row)
+        elif (
+            numeric
+            and numeric.group(0) in name
+            and (
+                "MODULE" in package.upper()
+                or "LCD" in desc.upper()
+                or "显示" in desc
+                or "字符" in desc
+            )
+        ):
+            # e.g. LCD1602A -> LCM1602K-NSW-BBW / MODULE-TH_LCM1602K
+            seen.add(key)
             alternatives.append(row)
     if exact:
         return {"status": "found", "match": exact[0], "alternatives": alternatives[:5]}
@@ -142,23 +178,37 @@ def check_parts(parts: list[dict[str, Any]]) -> dict[str, Any]:
             lcsc = str(part.get("lcsc") or "").strip()
             if not mpn and not lcsc:
                 continue
-            key = f"{mpn}|{lcsc}"
-            cached = cache.get(key)
-            if cached and time.time() - cached.get("at", 0) < CACHE_TTL:
-                result = cached.get("result")
-            else:
-                data = _invoke(sid, _query_js(mpn, lcsc))
-                if not data.get("ok"):
+            all_rows: list[dict[str, Any]] = []
+            result: dict[str, Any] | None = None
+            errors: list[str] = []
+            for term in _terms(mpn, lcsc):
+                key = f"{mpn}|{lcsc}|{term}"
+                cached = cache.get(key)
+                if cached and time.time() - cached.get("at", 0) < CACHE_TTL:
+                    term_result = cached.get("result")
+                else:
+                    data = _invoke(sid, _query_js(term, lcsc))
+                    if not data.get("ok"):
+                        errors.append((data.get("error") or {}).get("code", "QUERY_FAILED"))
+                        continue
+                    term_result = _normalize(data.get("value") or [], mpn, lcsc)
+                    cache[key] = {"at": time.time(), "result": term_result}
+                    _save_cache(cache)
+                if term_result.get("status") == "found":
+                    result = term_result
+                    break
+                if term_result.get("alternatives"):
+                    all_rows.extend(term_result["alternatives"])
+            if result is None:
+                if all_rows:
+                    result = _normalize(all_rows, mpn, lcsc)
+                else:
                     result = {
-                        "status": "error",
+                        "status": "error" if errors and not mpn else "missing",
                         "match": None,
                         "alternatives": [],
-                        "error": (data.get("error") or {}).get("code", "QUERY_FAILED"),
+                        "error": errors[0] if errors else "",
                     }
-                else:
-                    result = _normalize(data.get("value") or [], mpn, lcsc)
-                cache[key] = {"at": time.time(), "result": result}
-                _save_cache(cache)
             results.append(
                 {
                     "ref": part.get("ref", ""),

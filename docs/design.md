@@ -231,7 +231,7 @@ devboard.flow
 | 9 | Change | 变更请求 | 影响分析、diff、新版本 | 用户确认 |
 
 > P1 实际执行到 **Schematic** 结束：生成逻辑 netlist 和可读网络视图；EDA `.eprj3` 写入、ERC/DRC 是下一阶段。  
-> Sourcing 会调用 `lceda-pro` 系统库做 `library_check`：精确命中 / 替代候选 / 缺失。缺失时提示用户改选或上传封装/引脚定义；当前为警告门，下一版升级为阻塞门。
+> Sourcing 会调用 `lceda-pro` 系统库做 `library_check`：精确命中 / 替代候选 / 缺失。查询会做多关键词与功能归一化（例如 `LCD1602A` 可匹配 `LCM1602K-NSW-BBW` 模块），避免只因名称不同误判缺失。缺失时提示用户改选或上传封装/引脚定义；当前为警告门，下一版升级为阻塞门。
 
 ### 4.3 阶段门
 

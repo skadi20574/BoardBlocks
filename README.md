@@ -31,7 +31,9 @@ python run.py
 - **没有主控白名单**：模型根据需求决定主控；AT89C51 / ESP32-S3 / 其他型号都可以进入规划
 - 规划结果落到 `agent_plan.json`；选型和原理图各有一个独立 `agent_review.json`
 - 选型：生成 BOM，标注 `VERIFIED` / `NEEDS_REVIEW`
-- **嘉立创库核对**：`lceda-pro` 系统库查询，结果写入 `library_check.json`；缺料给出替代候选/询问用户
+- **嘉立创库核对**：`lceda-pro` 系统库多关键词查询，结果写入 `library_check.json`；缺料给出替代候选/询问用户
+  - 例：`LCD1602A` 可匹配 `LCM1602K-NSW-BBW` 模块；`AT89C51` 可给出 `AT89C2051` / `AT89S52` 候选
+  - 示例型号不是用户约束：模型可以选择别的显示/RTC，库核对只对实际 BOM 负责
 - 查阅手册：真实下载 datasheet PDF，抽取页数/事实，写入 `datasheet_facts.json`
 - 原理图：生成逻辑 `schematic.netlist.json`、可读网络视图 `schematic.svg`、设计检查
 - 对话框下方运行状态条：模型 / 推理档位 / 轮次 / 步骤 / tok/s / token / 缓存命中 / 上下文估算
