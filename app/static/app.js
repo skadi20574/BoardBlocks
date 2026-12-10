@@ -103,8 +103,8 @@ function renderTop() {
     runChip.innerHTML = `<i class="dot"></i> 草稿`;
   }
 
-  $("#modeBadge").textContent = p?.mode === "pro" ? "专业模式" : "新手模式";
-  $("#railCount").textContent = `${p?.stages?.length || 8} stages`;
+  $("#modeBadge").textContent = p?.mode === "pro" ? "PRO MODE" : "GUIDED MODE";
+  $("#railCount").textContent = `${String(p?.stages?.length || 8).padStart(2, "0")} NODES`;
 
   const select = $("#projectSelect");
   const options = state.projects.map((item) => `<option value="${esc(item.id)}">${esc(item.name)}</option>`).join("");

@@ -271,31 +271,31 @@ def _board_svg(spec: dict[str, Any]) -> str:
         '<rect width="360" height="360" fill="#0d131a"/>',
         '<defs><pattern id="grid" width="18" height="18" patternUnits="userSpaceOnUse"><path d="M18 0H0V18" fill="none" stroke="#1b2733" stroke-width="1"/></pattern></defs>',
         '<rect width="360" height="360" fill="url(#grid)"/>',
-        f'<rect x="{x0}" y="{y0}" width="{bw}" height="{bh}" rx="{board.get("cornerRadius", 4) * scale}" fill="#14202a" stroke="#c98a5b" stroke-width="2"/>',
+        f'<rect x="{x0}" y="{y0}" width="{bw}" height="{bh}" rx="{board.get("cornerRadius", 4) * scale}" fill="#0b171a" stroke="#5eead4" stroke-width="1.4"/>',
         f'<rect x="{x0+4}" y="{y0+4}" width="{bw-8}" height="{bh-8}" rx="{max(1, board.get("cornerRadius", 4) * scale - 2)}" fill="none" stroke="#2b3b48" stroke-width="1"/>',
     ]
     for hole in board.get("holes", []):
         cx, cy = X(float(hole["x"])), Y(float(hole["y"]))
         r = max(2.5, float(hole["d"]) * scale / 2)
-        parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" fill="#0b1016" stroke="#d7a06a" stroke-width="1.2"/>')
+        parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" fill="#070c0e" stroke="#5f7f82" stroke-width="1"/>')
         parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r*0.45:.1f}" fill="none" stroke="#6b4a35" stroke-width="1"/>')
     for slot in board.get("slots", []):
         parts.append(
             f'<rect x="{X(float(slot["x"])):.1f}" y="{Y(float(slot["y"])):.1f}" '
             f'width="{float(slot["w"])*scale:.1f}" height="{float(slot["h"])*scale:.1f}" '
-            f'rx="{float(slot.get("r", 1))*scale:.1f}" fill="#0b1016" stroke="#d7a06a" stroke-width="1.2"/>'
+            f'rx="{float(slot.get("r", 1))*scale:.1f}" fill="#070c0e" stroke="#5f7f82" stroke-width="1"/>'
         )
 
     # block placement, normalized to board coordinates
     blocks = [
         (4, 30, 14, 12, "USB-C", "#5eead4"),
-        (22, 30, 16, 16, "ESP32-S3", "#c98a5b"),
-        (42, 32, 6, 6, "LDO", "#d7a06a"),
-        (8, 9, 15, 9, "OLED", "#8cb8ff"),
-        (28, 8, 12, 7, "Buzzer", "#e8a07a"),
-        (44, 9, 5, 5, "LED", "#f6d365"),
-        (8, 20, 7, 5, "SW1", "#9aa7b2"),
-        (17, 20, 7, 5, "SW2", "#9aa7b2"),
+        (22, 30, 16, 16, "ESP32-S3", "#8fb8c0"),
+        (42, 32, 6, 6, "LDO", "#5eead4"),
+        (8, 9, 15, 9, "OLED", "#7ea7d8"),
+        (28, 8, 12, 7, "Buzzer", "#d9b36e"),
+        (44, 9, 5, 5, "LED", "#d9b36e"),
+        (8, 20, 7, 5, "SW1", "#78909c"),
+        (17, 20, 7, 5, "SW2", "#78909c"),
     ]
     for bx, by, bwd, bht, label, color in blocks:
         # scale from 50mm reference to board size
@@ -326,12 +326,12 @@ def _board_svg(spec: dict[str, Any]) -> str:
 def _schematic_svg(spec: dict[str, Any]) -> str:
     boxes = [
         (20, 50, 90, 50, "USB-C\n5V", "#5eead4"),
-        (150, 50, 90, 50, "LDO\n3.3V", "#d7a06a"),
-        (280, 40, 120, 70, spec["mcu"]["part"].split("-")[0] + "\nMCU", "#c98a5b"),
-        (450, 30, 120, 44, "I2C OLED\n0x3C", "#8cb8ff"),
-        (450, 90, 120, 44, "SHT30\n0x44", "#8cb8ff"),
-        (450, 150, 120, 44, "Buzzer\nIO6", "#e8a07a"),
-        (450, 210, 120, 44, "LED / Keys\nIO7-9", "#f6d365"),
+        (150, 50, 90, 50, "LDO\n3.3V", "#5eead4"),
+        (280, 40, 120, 70, spec["mcu"]["family"] + "\nMCU", "#8fb8c0"),
+        (450, 30, 120, 44, "I2C OLED\n0x3C", "#7ea7d8"),
+        (450, 90, 120, 44, "SHT30\n0x44", "#7ea7d8"),
+        (450, 150, 120, 44, "Buzzer\nIO6", "#d9b36e"),
+        (450, 210, 120, 44, "LED / Keys\nIO7-9", "#d9b36e"),
     ]
     parts = [
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 620 290" role="img" aria-label="Schematic block plan">',
@@ -363,9 +363,9 @@ def _power_svg(spec: dict[str, Any]) -> str:
     ]
     nodes = [
         (30, 70, 120, 54, "USB-C 5V", "#5eead4"),
-        (210, 70, 120, 54, "Fuse + TVS", "#9aa7b2"),
-        (390, 40, 170, 54, "AMS1117-3.3", "#d7a06a"),
-        (390, 120, 170, 54, "5V LOAD", "#e8a07a"),
+        (210, 70, 120, 54, "Fuse + TVS", "#78909c"),
+        (390, 40, 170, 54, "AMS1117-3.3", "#5eead4"),
+        (390, 120, 170, 54, "5V LOAD", "#8fb8c0"),
     ]
     for x, y, w, h, label, color in nodes:
         parts.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="8" fill="{color}18" stroke="{color}" stroke-width="1.2"/>')
