@@ -5,6 +5,7 @@
 **BoardBlocks** 是一个独立运行的模块化开发板设计 Agent。它把需求、主控、IO、电源、选型、原理图、PCB、制造包和上电测试拆成可组合的流程，让新手能拼、专业人能控。
 
 - 项目名：**BoardBlocks 飞线计划**
+- 版本：**0.1.0-alpha.1**
 - 形态：独立本地 Agent + WebUI；一行命令启动
 - 模型：用户自备 API Key，支持 DeepSeek / OpenAI-compatible 服务
 - EDA：嘉立创 EDA 专业版 CLI 与 `.eprj3`
