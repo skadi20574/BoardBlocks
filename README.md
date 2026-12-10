@@ -30,8 +30,10 @@ python run.py
 - 新建项目 / 一键演示 / 重新生成
 - 需求、主控、IO、电源、原理图、PCB、BOM、上电测试的产物 inspector
 - 板框/开槽/孔、块级 PCB 预览、电源树、BOM 表
+- 对话框下方运行状态条：模型 / 推理档位 / 轮次 / 步骤 / tok/s / token / 缓存命中 / 上下文估算
+- “本轮权限” popover：项目读写、EDA 探测、EDA 写入、模型 API、网络、安装、下载
 - DeepSeek / OpenAI-compatible 模型设置（Key 只保存在进程内存）
-- EDA 安装检测
+- EDA 安装检测与 `doctor` 探测
 
 **边界**：P0 的原理图/PCB 是预览产物，不是最终 `.eprj3` 写入；真实 EDA 写入、ERC/DRC、Gerber 在 P1 接入。界面和产物会明确标注 `P0 PREVIEW`，不把演示说成已完成制造。
 

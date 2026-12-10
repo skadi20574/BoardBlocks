@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import eda, providers
+from . import eda, providers, runtime
 from .demo import STAGES, build_artifacts, now_iso
 from .store import (
     get_project,
@@ -69,6 +69,10 @@ async def index() -> FileResponse:
     return FileResponse(STATIC / "index.html")
 
 
+def _with_runtime(project: dict[str, Any]) -> dict[str, Any]:
+    return {**project, "runtime": runtime.build(project)}
+
+
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
     cfg = providers.public_config()
@@ -105,7 +109,7 @@ async def projects() -> list[dict[str, Any]]:
 
 @app.post("/api/projects")
 async def create_project(data: ProjectIn) -> dict[str, Any]:
-    return new_project(data.name, data.mode, data.description)
+    return _with_runtime(new_project(data.name, data.mode, data.description))
 
 
 @app.get("/api/projects/{project_id}")
@@ -113,7 +117,7 @@ async def project_detail(project_id: str) -> dict[str, Any]:
     project = get_project(project_id)
     if not project:
         raise HTTPException(status_code=404, detail="project not found")
-    return project
+    return _with_runtime(project)
 
 
 @app.post("/api/projects/{project_id}/run")
@@ -122,13 +126,13 @@ async def run(project_id: str, data: RunIn | None = None) -> dict[str, Any]:
     if not project:
         raise HTTPException(status_code=404, detail="project not found")
     if project.get("running"):
-        return {"ok": False, "message": "项目正在生成", "project": project}
+        return {"ok": False, "message": "项目正在生成", "project": _with_runtime(project)}
     reset_for_run(project)
     save_project(project)
     task = asyncio.create_task(_run_project(project_id))
     _TASKS.add(task)
     task.add_done_callback(_TASKS.discard)
-    return {"ok": True, "message": "已开始生成", "project": project}
+    return {"ok": True, "message": "已开始生成", "project": _with_runtime(project)}
 
 
 @app.post("/api/projects/{project_id}/reset")
@@ -141,7 +145,7 @@ async def reset(project_id: str) -> dict[str, Any]:
     project["status"] = "draft"
     project["current_stage"] = "intake"
     save_project(project)
-    return project
+    return _with_runtime(project)
 
 
 @app.post("/api/projects/{project_id}/approve")
@@ -157,7 +161,7 @@ async def approve(project_id: str, data: ApproveIn) -> dict[str, Any]:
     stage["status"] = "approved"
     project["updated_at"] = now_iso()
     save_project(project)
-    return project
+    return _with_runtime(project)
 
 
 @app.post("/api/projects/{project_id}/message")
@@ -167,9 +171,12 @@ async def message(project_id: str, data: MessageIn) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="project not found")
     text = data.text.strip()
     project.setdefault("messages", []).append({"role": "user", "content": text, "at": now_iso()})
+    stats = project.setdefault("stats", {})
+    stats["rounds"] = int(stats.get("rounds") or 0) + 1
 
     lowered = text.lower()
     start_words = ("开始", "生成", "run", "跑一下", "出方案")
+    meta: dict[str, Any] | None = None
     if any(w in lowered for w in start_words):
         if not project.get("running"):
             reset_for_run(project)
@@ -185,11 +192,19 @@ async def message(project_id: str, data: MessageIn) -> dict[str, Any]:
         label = "demo"
     else:
         history = [{"role": m["role"], "content": m["content"]} for m in project["messages"][-12:]]
-        reply, label = await providers.chat(history, project)
+        reply, label, meta = await providers.chat(history, project)
+
+    if meta:
+        if meta.get("tokens") is not None:
+            stats["tokens"] = int(stats.get("tokens") or 0) + int(meta["tokens"])
+        if meta.get("tok_per_s") is not None:
+            stats["tok_per_s"] = meta["tok_per_s"]
+        if meta.get("cache_hit") is not None:
+            stats["cache_hit"] = meta["cache_hit"]
 
     project["messages"].append({"role": "assistant", "content": reply, "at": now_iso(), "provider": label})
     save_project(project)
-    return project
+    return _with_runtime(project)
 
 
 def _artifact_media(artifact: dict[str, Any]) -> tuple[str, str]:
@@ -263,6 +278,8 @@ async def _run_project(project_id: str) -> None:
             live["artifacts"][stage["id"]] = stage_artifacts
             stage_obj["artifacts"] = [a["id"] for a in stage_artifacts]
             stage_obj["status"] = "done"
+            stats = live.setdefault("stats", {})
+            stats["steps"] = int(stats.get("steps") or 0) + 1
             save_project(live)
         live = get_project(project_id)
         if live:

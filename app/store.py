@@ -113,6 +113,11 @@ def reset_for_run(project: dict[str, Any]) -> None:
     project["artifacts"] = {}
     project["status"] = "running"
     project["running"] = True
+    stats = project.setdefault("stats", {})
+    stats["steps"] = 0
+    stats["tok_per_s"] = None
+    stats["cache_hit"] = None
+    stats.setdefault("started_at", now_iso())
     for stage in project["stages"]:
         stage["status"] = "pending"
         stage["artifacts"] = []
@@ -133,6 +138,14 @@ def seed_demo() -> dict[str, Any]:
         payload["status"] = "done"
         payload["current_stage"] = "bringup"
         payload["demo"] = True
+        payload["stats"] = {
+            "rounds": 1,
+            "steps": len(STAGES),
+            "tokens": None,
+            "tok_per_s": None,
+            "cache_hit": None,
+            "started_at": now_iso(),
+        }
         payload["stages"] = [
             {
                 **stage,

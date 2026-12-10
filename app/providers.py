@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -80,12 +81,16 @@ def demo_reply(text: str, project: dict[str, Any]) -> str:
     )
 
 
-async def chat(messages: list[dict[str, str]], project: dict[str, Any]) -> tuple[str, str]:
-    """Return (content, provider_label)."""
+async def chat(messages: list[dict[str, str]], project: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
+    """Return (content, provider_label, usage_meta).
+
+    usage_meta is always local to this call. Demo mode deliberately reports
+    no token usage instead of inventing numbers.
+    """
     cfg = get_config()
     last = messages[-1]["content"] if messages else ""
     if cfg.provider == "demo" or not cfg.api_key:
-        return demo_reply(last, project), "demo"
+        return demo_reply(last, project), "demo", {"tokens": None, "tok_per_s": None, "cache_hit": None, "model": "demo"}
 
     base = cfg.base_url.rstrip("/")
     url = base + "/chat/completions"
@@ -105,6 +110,7 @@ async def chat(messages: list[dict[str, str]], project: dict[str, Any]) -> tuple
         "temperature": 0.3,
     }
     try:
+        started = time.perf_counter()
         async with httpx.AsyncClient(timeout=45) as client:
             resp = await client.post(
                 url,
@@ -113,7 +119,27 @@ async def chat(messages: list[dict[str, str]], project: dict[str, Any]) -> tuple
             )
             resp.raise_for_status()
             data = resp.json()
+            elapsed = max(0.001, time.perf_counter() - started)
             content = data["choices"][0]["message"]["content"].strip()
-            return content, f"{cfg.provider}:{cfg.model}"
+            usage = data.get("usage") or {}
+            completion = int(usage.get("completion_tokens") or 0)
+            total = usage.get("total_tokens")
+            prompt_tokens = int(usage.get("prompt_tokens") or 0)
+            cached = usage.get("prompt_cache_hit_tokens")
+            cache_hit = None
+            if cached is not None and prompt_tokens:
+                cache_hit = round(float(cached) / prompt_tokens * 100, 1)
+            tps = round(completion / elapsed, 1) if completion else None
+            return content, f"{cfg.provider}:{cfg.model}", {
+                "tokens": total,
+                "tok_per_s": tps,
+                "cache_hit": cache_hit,
+                "model": cfg.model,
+                "elapsed": round(elapsed, 3),
+            }
     except Exception as exc:  # noqa: BLE001 - surface a readable UI error
-        return f"模型调用失败：{type(exc).__name__}。已保留当前项目，不会写坏产物。可以检查 Base URL / Model / Key，或切回 Demo。", "error"
+        return (
+            f"模型调用失败：{type(exc).__name__}。已保留当前项目，不会写坏产物。可以检查 Base URL / Model / Key，或切回 Demo。",
+            "error",
+            {"tokens": None, "tok_per_s": None, "cache_hit": None, "model": cfg.model},
+        )

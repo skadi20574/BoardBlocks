@@ -687,6 +687,14 @@ def make_project_payload(project_id: str, name: str, mode: str, description: str
         "running": False,
         "demo": True,
         "spec": spec,
+        "stats": {
+            "rounds": 0,
+            "steps": 0,
+            "tokens": None,
+            "tok_per_s": None,
+            "cache_hit": None,
+            "started_at": now_iso(),
+        },
         "stages": stages,
         "artifacts": artifacts,
         "messages": [

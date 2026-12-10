@@ -181,6 +181,60 @@ function renderStage() {
   $("#resetBtn")?.addEventListener("click", resetProject);
 }
 
+function formatCount(value) {
+  if (value === null || value === undefined) return "—";
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "—";
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1)}B`;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(n);
+}
+
+function renderRuntime() {
+  const r = state.project?.runtime;
+  if (!r) {
+    $("#runtimeModel").textContent = "Demo Agent";
+    $("#runtimeTarget").textContent = "TARGET DeepSeek-V4.1-Flash";
+    $("#runtimeEffort").textContent = "MAX";
+    $("#runtimeMode").textContent = "DEMO";
+    $("#runtimeMode").className = "runtime-mode";
+    $("#runtimeRounds").textContent = "0";
+    $("#runtimeSteps").textContent = "0";
+    $("#runtimeTps").textContent = "—";
+    $("#runtimeTokens").textContent = "—";
+    $("#runtimeCache").textContent = "—";
+    $("#runtimeCtx").textContent = "0%";
+    $("#permissionList").innerHTML = "";
+    return;
+  }
+  const model = r.model || {};
+  const session = r.session || {};
+  $("#runtimeModel").textContent = model.display || "Demo Agent";
+  $("#runtimeTarget").textContent = `TARGET ${model.target || "DeepSeek-V4.1-Flash"}`;
+  $("#runtimeEffort").textContent = String(model.effort || "Max").toUpperCase();
+  $("#runtimeMode").textContent = model.demo ? "DEMO" : "LIVE";
+  $("#runtimeMode").className = `runtime-mode${model.demo ? "" : " live"}`;
+  $("#runtimeRounds").textContent = formatCount(session.rounds);
+  $("#runtimeSteps").textContent = formatCount(session.steps);
+  $("#runtimeTps").textContent = session.tok_per_s == null ? "—" : Number(session.tok_per_s).toFixed(1);
+  $("#runtimeTokens").textContent = formatCount(session.tokens);
+  $("#runtimeCache").textContent = session.cache_hit == null ? "—" : `${Number(session.cache_hit).toFixed(1)}%`;
+  $("#runtimeCtx").textContent = `${session.context_percent ?? 0}%`;
+  $("#runtimeCtx").title = `上下文估算：${formatCount(session.context_tokens)} / 128k tok`;
+
+  const statusText = { granted: "ALLOW", limited: "LIMITED", denied: "DENY", planned: "P1" };
+  $("#permissionList").innerHTML = (r.permissions || []).map((p) => `
+    <div class="permission-item">
+      <span class="permission-dot ${esc(p.status)}"></span>
+      <div>
+        <div class="permission-label">${esc(p.label)}</div>
+        <div class="permission-detail">${esc(p.detail || "")}</div>
+      </div>
+      <span class="permission-status ${esc(p.status)}">${esc(statusText[p.status] || p.status)}</span>
+    </div>`).join("");
+}
+
 function renderChat() {
   const log = $("#chatLog");
   const p = state.project;
@@ -329,6 +383,7 @@ function renderAll() {
   renderStage();
   renderChat();
   renderArtifacts();
+  renderRuntime();
 }
 
 async function selectProject(id) {
@@ -515,6 +570,18 @@ function bind() {
   });
   $("#settingsBtn").addEventListener("click", openSettings);
   $("#edaChip").addEventListener("click", probeEda);
+  $("#permissionBtn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    const pop = $("#permissionPopover");
+    pop.hidden = !pop.hidden;
+  });
+  $("#permissionClose").addEventListener("click", () => { $("#permissionPopover").hidden = true; });
+  document.addEventListener("click", (e) => {
+    const pop = $("#permissionPopover");
+    if (pop && !pop.hidden && !e.target.closest("#permissionPopover") && !e.target.closest("#permissionBtn")) {
+      pop.hidden = true;
+    }
+  });
   $("#createProjectBtn").addEventListener("click", createProject);
   $("#saveSettingsBtn").addEventListener("click", () => saveSettings(false));
   $("#clearKeyBtn").addEventListener("click", () => saveSettings(true));
