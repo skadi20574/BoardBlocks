@@ -14,6 +14,27 @@
 
 “飞线”在硬件里是把断开的点连起来；在这里也是把需求、模块、文档和验证流程连成一条可执行路径。它既指模块之间的连接，也保留硬件调试时 0Ω/飞线的真实含义。
 
+## P0 WebUI
+
+![BoardBlocks P0 WebUI](docs/images/p0-webui.png)
+
+```powershell
+python -m pip install -r requirements.txt
+python run.py
+# http://127.0.0.1:8765
+```
+
+当前 P0 已可运行：
+
+- 8 阶段流程与阶段轨
+- 新建项目 / 一键演示 / 重新生成
+- 需求、主控、IO、电源、原理图、PCB、BOM、上电测试的产物 inspector
+- 板框/开槽/孔、块级 PCB 预览、电源树、BOM 表
+- DeepSeek / OpenAI-compatible 模型设置（Key 只保存在进程内存）
+- EDA 安装检测
+
+**边界**：P0 的原理图/PCB 是预览产物，不是最终 `.eprj3` 写入；真实 EDA 写入、ERC/DRC、Gerber 在 P1 接入。界面和产物会明确标注 `P0 PREVIEW`，不把演示说成已完成制造。
+
 ## 设计文档
 
 - [系统设计方案](docs/design.md)

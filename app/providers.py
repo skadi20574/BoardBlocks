@@ -1,0 +1,119 @@
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+
+
+@dataclass
+class ProviderConfig:
+    provider: str = "demo"
+    base_url: str = "https://api.deepseek.com"
+    model: str = "deepseek-chat"
+    api_key: str = field(default="", repr=False)
+
+    def public(self) -> dict[str, Any]:
+        return {
+            "provider": self.provider,
+            "base_url": self.base_url,
+            "model": self.model,
+            "has_key": bool(self.api_key),
+        }
+
+
+_LOCK = threading.RLock()
+_CONFIG = ProviderConfig()
+
+
+def get_config() -> ProviderConfig:
+    with _LOCK:
+        return _CONFIG
+
+
+def public_config() -> dict[str, Any]:
+    return get_config().public()
+
+
+def update_config(data: dict[str, Any]) -> dict[str, Any]:
+    global _CONFIG
+    with _LOCK:
+        provider = str(data.get("provider") or _CONFIG.provider).strip()
+        if provider not in {"demo", "deepseek", "openai-compatible"}:
+            provider = "demo"
+        base_url = str(data.get("base_url") or _CONFIG.base_url).strip().rstrip("/")
+        model = str(data.get("model") or _CONFIG.model).strip()
+        api_key = _CONFIG.api_key
+        if data.get("api_key"):
+            api_key = str(data["api_key"]).strip()
+        if data.get("clear_key"):
+            api_key = ""
+        _CONFIG = ProviderConfig(
+            provider=provider,
+            base_url=base_url,
+            model=model,
+            api_key=api_key,
+        )
+        return _CONFIG.public()
+
+
+def demo_reply(text: str, project: dict[str, Any]) -> str:
+    t = (text or "").strip().lower()
+    if any(k in t for k in ("开始", "生成", "run", "跑一下", "出方案")):
+        return "开始生成。你会看到 8 个阶段依次点亮；原理图和 PCB 目前是 P0 预览，真实 EDA 写入会在 P1 接入。"
+    if any(k in t for k in ("stm32", "换主控", "换一个mcu")):
+        return "P0 先固定一个示例主控来打通链路；MCU Adapter 会在 P1 支持按需解析和切换。你可以在设计文档第 5 节看到扩展方式。"
+    if any(k in t for k in ("i2c", "oled", "屏幕")):
+        return "I2C 已经规划在 IO4/IO5，默认 4.7k 上拉，并预留 0Ω 跳线。你可以在右侧 IO 规划里看到地址和备注。"
+    if any(k in t for k in ("电源", "3.3", "ldo")):
+        return "电源按 USB-C 5V → AMS1117-3.3 规划，3V3 预算 300mA；正式生成前会做压差/热耗和保险丝余量计算。"
+    if any(k in t for k in ("pcb", "板框", "开槽", "孔")):
+        return "板框是 50×50mm 圆角矩形、4 个 M3 孔、一个 20×5mm 开槽；右侧 PCB 预览可以看到块级布局。真实 DRC 在 P1 接入。"
+    if any(k in t for k in ("测试", "故障", "tp")):
+        return "测试点覆盖 5V、3.3V、GND、SDA、SCL、EN；故障树按“现象 → 测点 → 预期 → 下一步”组织。"
+    if any(k in t for k in ("模型", "key", "api")):
+        return "右上角“模型”可以切换到 DeepSeek 或 OpenAI-compatible 服务，Key 只保存在当前进程内存，不写入项目文件。"
+    return (
+        "我可以继续细化需求、换功能块、解释某个阶段，或者直接“开始生成”。"
+        "当前是 P0 演示模式，重点看流程、阶段门和产物结构。"
+    )
+
+
+async def chat(messages: list[dict[str, str]], project: dict[str, Any]) -> tuple[str, str]:
+    """Return (content, provider_label)."""
+    cfg = get_config()
+    last = messages[-1]["content"] if messages else ""
+    if cfg.provider == "demo" or not cfg.api_key:
+        return demo_reply(last, project), "demo"
+
+    base = cfg.base_url.rstrip("/")
+    url = base + "/chat/completions"
+    payload = {
+        "model": cfg.model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "你是 BoardBlocks 的开发板设计 Intake Agent。"
+                    "用中文回答，简洁、具体，优先问一个最关键的问题。"
+                    "不要声称已经生成真实原理图/PCB；当前是 P0 设计流程演示。"
+                ),
+            },
+            *messages[-12:],
+        ],
+        "temperature": 0.3,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=45) as client:
+            resp = await client.post(
+                url,
+                headers={"Authorization": f"Bearer {cfg.api_key}", "Content-Type": "application/json"},
+                json=payload,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            content = data["choices"][0]["message"]["content"].strip()
+            return content, f"{cfg.provider}:{cfg.model}"
+    except Exception as exc:  # noqa: BLE001 - surface a readable UI error
+        return f"模型调用失败：{type(exc).__name__}。已保留当前项目，不会写坏产物。可以检查 Base URL / Model / Key，或切回 Demo。", "error"

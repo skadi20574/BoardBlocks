@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BoardBlocks · 飞线计划</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="bg-grid" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <span></span><span></span><span></span><span></span>
+      </div>
+      <div class="brand-text">
+        <strong>BoardBlocks</strong>
+        <small>飞线计划</small>
+      </div>
+    </div>
+
+    <div class="project-switcher">
+      <span class="eyebrow">PROJECT</span>
+      <select id="projectSelect" aria-label="选择项目"></select>
+    </div>
+
+    <div class="top-status">
+      <span class="chip" id="edaChip"><i class="dot"></i> EDA</span>
+      <span class="chip" id="modelChip"><i class="dot"></i> DEMO</span>
+      <span class="chip" id="runChip"><i class="dot"></i> 就绪</span>
+    </div>
+
+    <div class="top-actions">
+      <button class="btn ghost" id="newProjectBtn">新建项目</button>
+      <button class="btn ghost" id="settingsBtn">模型设置</button>
+    </div>
+  </header>
+
+  <div class="app">
+    <aside class="rail">
+      <div class="rail-head">
+        <span class="eyebrow">PROCESS</span>
+        <span class="rail-count" id="railCount">8 stages</span>
+      </div>
+      <div class="stage-list" id="stageList"></div>
+      <div class="rail-foot">
+        <div class="mini-note">
+          <span class="spark"></span>
+          <div>
+            <strong>P0 · WORKBENCH</strong>
+            <small>结构 / 阶段门 / 可视化真实<br>EDA 写入与 DRC 在 P1 接入</small>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <main class="workspace">
+      <section class="stage-head">
+        <div>
+          <div class="kicker" id="stageKicker">STAGE 01 / 08</div>
+          <h1 id="stageTitle">需求</h1>
+          <p id="stageDesc">把一句需求变成可执行的需求与板框规格。</p>
+        </div>
+        <div class="stage-actions" id="stageActions"></div>
+      </section>
+
+      <section class="content-grid">
+        <div class="panel chat-panel">
+          <div class="panel-head">
+            <div>
+              <span class="eyebrow">INTAKE</span>
+              <h2>设计对话</h2>
+            </div>
+            <span class="mode-badge" id="modeBadge">新手模式</span>
+          </div>
+          <div class="chat-log" id="chatLog"></div>
+          <div class="quick-chips" id="quickChips">
+            <button data-say="开始生成方案">开始生成方案</button>
+            <button data-say="解释一下电源">解释电源</button>
+            <button data-say="测试点怎么安排">测试点</button>
+            <button data-say="换个主控">换个主控</button>
+          </div>
+          <form class="composer" id="composer">
+            <input id="messageInput" autocomplete="off" placeholder="描述需求，或继续追问…" maxlength="2000">
+            <button class="btn primary" type="submit">发送</button>
+          </form>
+        </div>
+
+        <div class="panel inspector">
+          <div class="panel-head">
+            <div>
+              <span class="eyebrow">ARTIFACTS</span>
+              <h2>阶段产物</h2>
+            </div>
+            <span class="artifact-count" id="artifactCount">0 files</span>
+          </div>
+          <div class="artifact-tabs" id="artifactTabs"></div>
+          <div class="artifact-view" id="artifactView">
+            <div class="empty">
+              <div class="empty-mark">＋</div>
+              <p>选择一个阶段查看产物</p>
+              <small>JSON / Markdown / CSV / SVG 会在这里预览</small>
+            </div>
+          </div>
+          <div class="artifact-note" id="artifactNote"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="modal-backdrop" id="projectModal" hidden>
+    <div class="modal">
+      <div class="modal-head">
+        <div>
+          <span class="eyebrow">NEW PROJECT</span>
+          <h2>新建开发板</h2>
+        </div>
+        <button class="icon-btn" data-close="projectModal" aria-label="关闭">×</button>
+      </div>
+      <label>项目名
+        <input id="newName" placeholder="例如：桌面环境监测板" maxlength="80">
+      </label>
+      <div class="field-row">
+        <label>模式
+          <select id="newMode">
+            <option value="beginner">新手模式</option>
+            <option value="pro">专业模式</option>
+          </select>
+        </label>
+      </div>
+      <label>需求描述
+        <textarea id="newDescription" rows="6" placeholder="做一块 ESP32-S3 开发板：USB-C 供电，I2C OLED，蜂鸣器，两个按键…"></textarea>
+      </label>
+      <div class="sample-row">
+        <button class="sample" data-sample="esp32">ESP32-S3 环境监测</button>
+        <button class="sample" data-sample="stm32">STM32 最小系统</button>
+      </div>
+      <div class="modal-actions">
+        <button class="btn ghost" data-close="projectModal">取消</button>
+        <button class="btn primary" id="createProjectBtn">创建项目</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="settingsModal" hidden>
+    <div class="modal">
+      <div class="modal-head">
+        <div>
+          <span class="eyebrow">MODEL PROVIDER</span>
+          <h2>模型设置</h2>
+        </div>
+        <button class="icon-btn" data-close="settingsModal" aria-label="关闭">×</button>
+      </div>
+      <label>Provider
+        <select id="providerSelect">
+          <option value="demo">Demo（本地，无需 Key）</option>
+          <option value="deepseek">DeepSeek</option>
+          <option value="openai-compatible">OpenAI-compatible</option>
+        </select>
+      </label>
+      <label>Base URL
+        <input id="baseUrl" placeholder="https://api.deepseek.com">
+      </label>
+      <label>Model
+        <input id="modelName" placeholder="deepseek-chat">
+      </label>
+      <label>API Key
+        <input id="apiKey" type="password" placeholder="只保存在当前进程内存，不写入项目">
+      </label>
+      <p class="hint">Key 不会落盘、不会写进 Git；切换 Provider 后可随时清空。P0 默认 Demo 模式。</p>
+      <div class="modal-actions">
+        <button class="btn ghost" id="clearKeyBtn">清空 Key</button>
+        <button class="btn primary" id="saveSettingsBtn">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

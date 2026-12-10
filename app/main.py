@@ -1,0 +1,292 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import uvicorn
+from fastapi import FastAPI, HTTPException, Response
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import eda, providers
+from .demo import STAGES, build_artifacts, now_iso
+from .store import (
+    get_project,
+    list_projects,
+    new_project,
+    reset_for_run,
+    save_project,
+    seed_demo,
+)
+
+BASE = Path(__file__).resolve().parent
+STATIC = BASE / "static"
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    seed_demo()
+    yield
+
+
+app = FastAPI(title="BoardBlocks", version="0.1.0", lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")
+_TASKS: set[asyncio.Task[Any]] = set()
+
+
+class ProjectIn(BaseModel):
+    name: str = Field(default="未命名开发板", max_length=80)
+    mode: str = Field(default="beginner", pattern="^(beginner|pro)$")
+    description: str = Field(default="", max_length=4000)
+
+
+class MessageIn(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+
+
+class RunIn(BaseModel):
+    rerun: bool = True
+
+
+class ApproveIn(BaseModel):
+    stage: str
+
+
+class SettingsIn(BaseModel):
+    provider: str = "demo"
+    base_url: str = "https://api.deepseek.com"
+    model: str = "deepseek-chat"
+    api_key: str = ""
+    clear_key: bool = False
+
+
+@app.get("/")
+async def index() -> FileResponse:
+    return FileResponse(STATIC / "index.html")
+
+
+@app.get("/api/health")
+async def health() -> dict[str, Any]:
+    cfg = providers.public_config()
+    return {
+        "ok": True,
+        "app": "BoardBlocks",
+        "version": "0.1.0",
+        "eda": eda.health(),
+        "provider": cfg,
+        "demo_mode": cfg["provider"] == "demo" or not cfg["has_key"],
+        "stages": STAGES,
+    }
+
+
+@app.get("/api/eda/probe")
+async def eda_probe() -> dict[str, Any]:
+    return eda.probe()
+
+
+@app.get("/api/settings")
+async def get_settings() -> dict[str, Any]:
+    return providers.public_config()
+
+
+@app.post("/api/settings")
+async def set_settings(data: SettingsIn) -> dict[str, Any]:
+    return providers.update_config(data.model_dump())
+
+
+@app.get("/api/projects")
+async def projects() -> list[dict[str, Any]]:
+    return list_projects()
+
+
+@app.post("/api/projects")
+async def create_project(data: ProjectIn) -> dict[str, Any]:
+    return new_project(data.name, data.mode, data.description)
+
+
+@app.get("/api/projects/{project_id}")
+async def project_detail(project_id: str) -> dict[str, Any]:
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    return project
+
+
+@app.post("/api/projects/{project_id}/run")
+async def run(project_id: str, data: RunIn | None = None) -> dict[str, Any]:
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    if project.get("running"):
+        return {"ok": False, "message": "项目正在生成", "project": project}
+    reset_for_run(project)
+    save_project(project)
+    task = asyncio.create_task(_run_project(project_id))
+    _TASKS.add(task)
+    task.add_done_callback(_TASKS.discard)
+    return {"ok": True, "message": "已开始生成", "project": project}
+
+
+@app.post("/api/projects/{project_id}/reset")
+async def reset(project_id: str) -> dict[str, Any]:
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    reset_for_run(project)
+    project["running"] = False
+    project["status"] = "draft"
+    project["current_stage"] = "intake"
+    save_project(project)
+    return project
+
+
+@app.post("/api/projects/{project_id}/approve")
+async def approve(project_id: str, data: ApproveIn) -> dict[str, Any]:
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    stage = next((s for s in project.get("stages", []) if s["id"] == data.stage), None)
+    if not stage:
+        raise HTTPException(status_code=404, detail="stage not found")
+    if stage.get("status") != "done":
+        raise HTTPException(status_code=409, detail="stage is not done")
+    stage["status"] = "approved"
+    project["updated_at"] = now_iso()
+    save_project(project)
+    return project
+
+
+@app.post("/api/projects/{project_id}/message")
+async def message(project_id: str, data: MessageIn) -> dict[str, Any]:
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    text = data.text.strip()
+    project.setdefault("messages", []).append({"role": "user", "content": text, "at": now_iso()})
+
+    lowered = text.lower()
+    start_words = ("开始", "生成", "run", "跑一下", "出方案")
+    if any(w in lowered for w in start_words):
+        if not project.get("running"):
+            reset_for_run(project)
+            project["running"] = True
+            project["status"] = "running"
+            save_project(project)
+            task = asyncio.create_task(_run_project(project_id))
+            _TASKS.add(task)
+            task.add_done_callback(_TASKS.discard)
+            reply = "开始生成。你会看到 8 个阶段依次点亮；原理图和 PCB 目前是 P0 预览，真实 EDA 写入在 P1 接入。"
+        else:
+            reply = "已经在生成了，右侧阶段轨会实时更新。"
+        label = "demo"
+    else:
+        history = [{"role": m["role"], "content": m["content"]} for m in project["messages"][-12:]]
+        reply, label = await providers.chat(history, project)
+
+    project["messages"].append({"role": "assistant", "content": reply, "at": now_iso(), "provider": label})
+    save_project(project)
+    return project
+
+
+def _artifact_media(artifact: dict[str, Any]) -> tuple[str, str]:
+    content = artifact.get("content")
+    if not isinstance(content, str):
+        content = json.dumps(content, ensure_ascii=False, indent=2)
+    media = {
+        "json": "application/json",
+        "csv": "text/csv",
+        "svg": "image/svg+xml",
+        "markdown": "text/markdown",
+    }.get(artifact.get("kind", "text"), "text/plain")
+    return content, media
+
+
+@app.get("/api/projects/{project_id}/artifacts/{artifact_id}/download")
+async def download_artifact(project_id: str, artifact_id: str) -> PlainTextResponse:
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    artifact = _find_artifact(project, artifact_id)
+    if not artifact:
+        raise HTTPException(status_code=404, detail="artifact not found")
+    content, media = _artifact_media(artifact)
+    return PlainTextResponse(
+        content,
+        media_type=media,
+        headers={"Content-Disposition": f'attachment; filename="{artifact.get("name", artifact_id)}"'},
+    )
+
+
+@app.get("/api/projects/{project_id}/artifacts/{artifact_id}/raw")
+async def raw_artifact(project_id: str, artifact_id: str) -> Response:
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    artifact = _find_artifact(project, artifact_id)
+    if not artifact:
+        raise HTTPException(status_code=404, detail="artifact not found")
+    content, media = _artifact_media(artifact)
+    return Response(content=content, media_type=media)
+
+
+def _find_artifact(project: dict[str, Any], artifact_id: str) -> dict[str, Any] | None:
+    for stage_artifacts in (project.get("artifacts") or {}).values():
+        for artifact in stage_artifacts:
+            if artifact.get("id") == artifact_id:
+                return artifact
+    return None
+
+
+async def _run_project(project_id: str) -> None:
+    project = get_project(project_id)
+    if not project:
+        return
+    try:
+        artifacts = build_artifacts(project["spec"])
+        for stage in STAGES:
+            live = get_project(project_id)
+            if not live:
+                return
+            stage_obj = next((s for s in live["stages"] if s["id"] == stage["id"]), None)
+            if not stage_obj:
+                continue
+            stage_obj["status"] = "running"
+            live["current_stage"] = stage["id"]
+            live["status"] = "running"
+            save_project(live)
+            await asyncio.sleep(0.55)
+            stage_artifacts = artifacts.get(stage["id"], [])
+            live["artifacts"][stage["id"]] = stage_artifacts
+            stage_obj["artifacts"] = [a["id"] for a in stage_artifacts]
+            stage_obj["status"] = "done"
+            save_project(live)
+        live = get_project(project_id)
+        if live:
+            live["status"] = "done"
+            live["running"] = False
+            live["current_stage"] = "bringup"
+            save_project(live)
+    except Exception:
+        live = get_project(project_id)
+        if live:
+            live["status"] = "failed"
+            live["running"] = False
+            save_project(live)
+        raise
+
+
+@app.exception_handler(Exception)
+async def _unhandled(_request, exc: Exception) -> JSONResponse:
+    return JSONResponse(status_code=500, content={"ok": False, "error": type(exc).__name__, "message": str(exc)})
+
+
+def main() -> None:
+    uvicorn.run("app.main:app", host="127.0.0.1", port=8765, reload=False)
+
+
+if __name__ == "__main__":
+    main()
