@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import agent, eda, prompts, providers, runtime
+from . import agent, eda, eda_library, prompts, providers, runtime
 from .demo import STAGES, build_artifacts, now_iso
 from .store import (
     get_project,
@@ -350,6 +350,62 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
         # 2) Datasheet fetching is blocking I/O; keep the event loop responsive
         # so the UI can still render stage progress while PDFs download.
         artifacts = await asyncio.to_thread(build_artifacts, live["spec"], True)
+
+        # Real JLC library availability check for the critical parts. This is
+        # a tool call, not a model guess: missing / alternative results are
+        # written into the sourcing stage for the user to confirm.
+        design_components = live["spec"].get("design", {}).get("components", [])
+        critical = [
+            c
+            for c in design_components
+            if str(c.get("category", "")).lower() in {"mcu", "rtc", "display"} or str(c.get("ref")) in {"U1", "U2", "U3"}
+        ][:4]
+        if critical:
+            lib = await asyncio.to_thread(eda_library.check_parts, critical)
+            artifacts.setdefault("sourcing", []).append(
+                _artifact(
+                    "library_check",
+                    "library_check.json",
+                    "json",
+                    lib,
+                    "嘉立创 EDA 系统库核对结果；替代料必须用户确认后才能改 BOM。",
+                )
+            )
+            if lib.get("ok"):
+                missing = [r for r in lib.get("results", []) if r["status"] in {"missing", "error"}]
+                alternatives = [r for r in lib.get("results", []) if r["status"] == "alternative"]
+                if missing:
+                    live.setdefault("messages", []).append(
+                        {
+                            "role": "assistant",
+                            "content": (
+                                "嘉立创库核对需要你确认："
+                                + "；".join(f"{r['ref']} {r['mpn']} 缺失" for r in missing)
+                                + "。可以改选同定义器件，或上传封装/引脚定义。"
+                            ),
+                            "at": now_iso(),
+                            "provider": "eda-library",
+                        }
+                    )
+                elif alternatives:
+                    live.setdefault("messages", []).append(
+                        {
+                            "role": "assistant",
+                            "content": (
+                                "嘉立创库核对："
+                                + "；".join(
+                                    f"{r['ref']} {r['mpn']} 未精确命中，候选 "
+                                    + ", ".join(a.get("name", "") for a in r.get("alternatives", [])[:3])
+                                    for r in alternatives
+                                )
+                                + "。请确认替代料后再继续。"
+                            ),
+                            "at": now_iso(),
+                            "provider": "eda-library",
+                        }
+                    )
+            save_project(live)
+
         artifacts.setdefault("intake", []).append(
             _artifact(
                 "agent_plan",

@@ -1,0 +1,197 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+EXE = Path(r"C:\Program Files\lceda-pro\lceda-pro.exe")
+SCRATCH = Path(__file__).resolve().parent.parent / "fixtures" / "eda_scratch" / "blink.eprj3"
+CACHE = Path(__file__).resolve().parent.parent / "data" / "eda_library_cache.json"
+CACHE_TTL = 24 * 3600
+
+
+def _run(args: list[str], timeout: int | None = None) -> dict[str, Any]:
+    try:
+        p = subprocess.run(
+            [str(EXE), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": {"code": "TIMEOUT"}}
+    try:
+        return json.loads((p.stdout or "").strip())
+    except Exception:
+        return {"ok": False, "error": {"code": "BAD_OUTPUT", "raw": (p.stdout or "")[:300]}}
+
+
+def _invoke(session: str, code: str, timeout: int = 35_000) -> dict[str, Any]:
+    fd, path = tempfile.mkstemp(prefix="lib_", suffix=".js", text=True)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(code)
+        return _run(
+            ["invoke", "--session", session, "--code-file", path, "--ext-uuid", "eda", "--timeout", str(timeout)]
+        )
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _open() -> tuple[str | None, dict[str, Any]]:
+    data = _run(["open", "--path", str(SCRATCH).replace("\\", "/"), "--headless", "true"], timeout=60)
+    sid = (data.get("value") or {}).get("sessionId") if data.get("ok") else None
+    return sid, data
+
+
+def _close(sid: str) -> None:
+    _run(["session", "close", "--session", sid, "--destroy"], timeout=20)
+
+
+def _load_cache() -> dict[str, Any]:
+    try:
+        return json.loads(CACHE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_cache(data: dict[str, Any]) -> None:
+    CACHE.parent.mkdir(parents=True, exist_ok=True)
+    CACHE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _query_js(mpn: str, lcsc: str) -> str:
+    return f"""
+await eda.dmt_Project.waitForReady({json.dumps(str(SCRATCH).replace(chr(92), '/'))}, 120000);
+let info=null;
+for(let i=0;i<30;i++){{
+  info=await eda.dmt_Project.getCurrentProjectInfo();
+  if(info&&info.data&&info.data.length)break;
+  await new Promise(r=>eda.sys_Timer.setTimeoutTimer('lq'+i+'-'+Date.now(),500,r));
+}}
+const sys=await eda.lib_LibrariesList.getSystemLibraryUuid();
+let rows=[];
+const lcsc={json.dumps(lcsc)};
+const mpn={json.dumps(mpn)};
+if(lcsc && lcsc.startsWith('C')) {{
+  rows=await eda.lib_Device.getByLcscIds(lcsc, sys, true);
+}} else {{
+  rows=await eda.lib_Device.search(mpn, sys, undefined, undefined, 8, 1);
+}}
+return (rows||[]).slice(0,8).map(x=>({{
+  name:x.name||'', supplierId:x.supplierId||'', manufacturer:x.manufacturer||'',
+  package:x.footprintName||'', description:x.description||'',
+  datasheet:(x.otherProperty&&x.otherProperty['Datasheet'])||''
+}}));
+"""
+
+
+def _family(mpn: str) -> str:
+    # AT89C51 -> AT89, DS1302+ -> DS1302, LCD1602A -> LCD1602
+    m = re.match(r"([A-Z]+\d{2,})", (mpn or "").upper())
+    return m.group(1) if m else (mpn or "").upper()[:6]
+
+
+def _normalize(rows: list[dict[str, Any]], mpn: str, lcsc: str) -> dict[str, Any]:
+    target = (mpn or "").lower()
+    family = _family(mpn)
+    exact = []
+    alternatives = []
+    for row in rows:
+        name = str(row.get("name") or "")
+        sid = str(row.get("supplierId") or "")
+        if (lcsc and sid.upper() == lcsc.upper()) or (target and target in name.lower()):
+            exact.append(row)
+        elif family and family in name.upper():
+            alternatives.append(row)
+    if exact:
+        return {"status": "found", "match": exact[0], "alternatives": alternatives[:5]}
+    if alternatives:
+        return {"status": "alternative", "match": None, "alternatives": alternatives[:5]}
+    return {"status": "missing", "match": None, "alternatives": []}
+
+
+def check_parts(parts: list[dict[str, Any]]) -> dict[str, Any]:
+    started = time.time()
+    cache = _load_cache()
+    results: list[dict[str, Any]] = []
+    sid: str | None = None
+    try:
+        sid, opened = _open()
+        if not sid:
+            return {
+                "ok": False,
+                "error": "EDA_OPEN_FAILED",
+                "detail": opened.get("error"),
+                "results": [],
+                "summary": {"checked": 0, "found": 0, "alternative": 0, "missing": 0},
+                "duration_s": 0,
+            }
+        for part in parts[:6]:
+            mpn = str(part.get("mpn") or part.get("name") or "").strip()
+            lcsc = str(part.get("lcsc") or "").strip()
+            if not mpn and not lcsc:
+                continue
+            key = f"{mpn}|{lcsc}"
+            cached = cache.get(key)
+            if cached and time.time() - cached.get("at", 0) < CACHE_TTL:
+                result = cached.get("result")
+            else:
+                data = _invoke(sid, _query_js(mpn, lcsc))
+                if not data.get("ok"):
+                    result = {
+                        "status": "error",
+                        "match": None,
+                        "alternatives": [],
+                        "error": (data.get("error") or {}).get("code", "QUERY_FAILED"),
+                    }
+                else:
+                    result = _normalize(data.get("value") or [], mpn, lcsc)
+                cache[key] = {"at": time.time(), "result": result}
+                _save_cache(cache)
+            results.append(
+                {
+                    "ref": part.get("ref", ""),
+                    "mpn": mpn,
+                    "lcsc": lcsc,
+                    "status": result["status"],
+                    "match": result.get("match"),
+                    "alternatives": result.get("alternatives", []),
+                    "error": result.get("error", ""),
+                }
+            )
+    finally:
+        if sid:
+            _close(sid)
+    summary = {
+        "checked": len(results),
+        "found": sum(1 for r in results if r["status"] == "found"),
+        "alternative": sum(1 for r in results if r["status"] == "alternative"),
+        "missing": sum(1 for r in results if r["status"] == "missing"),
+        "error": sum(1 for r in results if r["status"] == "error"),
+    }
+    action = "proceed"
+    if any(r["status"] in {"missing", "error"} for r in results):
+        action = "ask_user"
+    elif any(r["status"] == "alternative" for r in results):
+        action = "propose_alternative"
+    return {
+        "ok": True,
+        "checked_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "source": "lceda-pro / system library",
+        "results": results,
+        "summary": summary,
+        "action": action,
+        "duration_s": round(time.time() - started, 1),
+        "note": "库核对是离线系统库结果；替代料必须人工确认后再改 BOM。",
+    }

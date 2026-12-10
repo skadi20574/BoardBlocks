@@ -223,14 +223,15 @@ devboard.flow
 | 1 | MCU Select | 需求、偏好 | `mcu_choice.json`、`mcu_model.json` | MCU Ready |
 | 2 | IO Inventory | 用户设备描述 | `io_map.json`、`pin_plan.json`、电源预算 | 引脚/电压/电流确认 |
 | 3 | Power Plan | IO/MCU | `power_tree.json`、保护/去耦/限流 | 电源预算通过 |
-| 4 | Sourcing | 架构/IO/电源 | `bom.csv`、`selection.json`、`datasheet_facts.json` | 选型证据 + NEEDS_REVIEW |
+| 4 | Sourcing | 架构/IO/电源 | `bom.csv`、`selection.json`、`datasheet_facts.json`、`library_check.json` | 选型证据 + 嘉立创库核对 + NEEDS_REVIEW |
 | 5 | Schematic | 选型/netlist | `schematic.netlist.json`、`schematic.svg`、`schematic_checks.json` | 逻辑检查 + 用户 |
 | 6 | PCB | 原理图/板框 | `.eprj3`、`drc.json`、叠层、截图 | DRC + 连通性 + 用户 |
 | 7 | Fabrication | PCB | Gerber、钻孔、PnP、BOM、STEP | 制造包检查 |
 | 8 | Bring-up | 设计 | `test_plan.json`、`fault_tree.json` | 测试计划确认 |
 | 9 | Change | 变更请求 | 影响分析、diff、新版本 | 用户确认 |
 
-> P1 实际执行到 **Schematic** 结束：生成逻辑 netlist 和可读网络视图；EDA `.eprj3` 写入、ERC/DRC 是下一阶段。
+> P1 实际执行到 **Schematic** 结束：生成逻辑 netlist 和可读网络视图；EDA `.eprj3` 写入、ERC/DRC 是下一阶段。  
+> Sourcing 会调用 `lceda-pro` 系统库做 `library_check`：精确命中 / 替代候选 / 缺失。缺失时提示用户改选或上传封装/引脚定义；当前为警告门，下一版升级为阻塞门。
 
 ### 4.3 阶段门
 

@@ -31,6 +31,7 @@ python run.py
 - **没有主控白名单**：模型根据需求决定主控；AT89C51 / ESP32-S3 / 其他型号都可以进入规划
 - 规划结果落到 `agent_plan.json`；选型和原理图各有一个独立 `agent_review.json`
 - 选型：生成 BOM，标注 `VERIFIED` / `NEEDS_REVIEW`
+- **嘉立创库核对**：`lceda-pro` 系统库查询，结果写入 `library_check.json`；缺料给出替代候选/询问用户
 - 查阅手册：真实下载 datasheet PDF，抽取页数/事实，写入 `datasheet_facts.json`
 - 原理图：生成逻辑 `schematic.netlist.json`、可读网络视图 `schematic.svg`、设计检查
 - 对话框下方运行状态条：模型 / 推理档位 / 轮次 / 步骤 / tok/s / token / 缓存命中 / 上下文估算
@@ -68,6 +69,8 @@ python run.py
 ## 当前边界
 
 P1 的“原理图”是**逻辑 netlist + 可读网络视图 + 模型审查**，不是可直接制造的 EDA `.eprj3` 原理图。真实 EDA 工程写入、ERC/DRC、Gerber 仍在下一阶段。
+
+库核对目前是**警告 + 询问**：缺料会显示候选/缺失并提示用户，但不会强行阻断流程。下一步把它升级为必须确认的阻塞门，并支持在 WebUI 里选择替代料或上传封装/引脚定义。
 
 ## 设计文档
 
