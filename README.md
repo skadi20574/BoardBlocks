@@ -8,7 +8,7 @@
 - 形态：独立本地 Agent + WebUI；一行命令启动
 - 模型：用户自备 API Key，支持 DeepSeek / OpenAI-compatible 服务
 - EDA：嘉立创 EDA 专业版 CLI 与 `.eprj3`
-- 当前阶段：**P1 需求 → 选型 → 查阅手册 → 原理图网络表**
+- 当前阶段：**P1 模型规划 → 选型 → 查手册 → 逻辑原理图**
 
 ## 为什么叫“飞线计划”
 
@@ -16,7 +16,7 @@
 
 ## P1 WebUI
 
-![BoardBlocks P1 WebUI](docs/images/p1-sourcing.png)
+![BoardBlocks P1 · AT89C51 model plan](docs/images/p1-at89.png)
 
 ```powershell
 python -m pip install -r requirements.txt
@@ -27,14 +27,29 @@ python run.py
 当前 P1 已可运行：
 
 - 9 阶段流程：需求、主控、IO、电源、选型、原理图、PCB、制造包、上电测试
-- 新建项目 → 输入需求 → 自动跑到**原理图阶段**结束
-- 选型：从显式目录生成 BOM，标注 `VERIFIED` / `NEEDS_REVIEW`
-- 查阅手册：下载 datasheet PDF、抽取页数/事实，写入 `datasheet_facts.json`
+- 新建项目 → 输入需求 → 模型规划 → 自动跑到**原理图阶段**结束
+- **没有主控白名单**：模型根据需求决定主控；AT89C51 / ESP32-S3 / 其他型号都可以进入规划
+- 规划结果落到 `agent_plan.json`；选型和原理图各有一个独立 `agent_review.json`
+- 选型：生成 BOM，标注 `VERIFIED` / `NEEDS_REVIEW`
+- 查阅手册：真实下载 datasheet PDF，抽取页数/事实，写入 `datasheet_facts.json`
 - 原理图：生成逻辑 `schematic.netlist.json`、可读网络视图 `schematic.svg`、设计检查
 - 对话框下方运行状态条：模型 / 推理档位 / 轮次 / 步骤 / tok/s / token / 缓存命中 / 上下文估算
 - “本轮权限” popover：项目读写、EDA 探测、EDA 写入、模型 API、网络、安装、下载
 - DeepSeek / OpenAI-compatible 模型设置
 - EDA 安装检测与 `doctor` 探测
+
+## 真实模型链路
+
+以 AT89C51 万年历项目为例：
+
+1. Intake 把需求交给规划 Agent；
+2. 规划 Agent 返回 MCU、IO、电源、板框、BOM、`REF.PIN` netlist；
+3. 工具检查主控/器件是否出现在 netlist；
+4. datasheet 服务下载 AT89C51、DS1302 手册并抽取事实；
+5. 选型审查 Agent 和原理图审查 Agent 独立找错；
+6. 流程停在原理图，等待用户确认。
+
+这些步骤不是“固定模板套结果”：模型输出会改变 MCU、BOM、网络和审查结论；工具负责拒绝明显不一致的结果。
 
 ## Key 存储
 
@@ -52,7 +67,7 @@ python run.py
 
 ## 当前边界
 
-P1 的“原理图”是**逻辑 netlist + 可读网络视图**，不是可直接制造的 EDA `.eprj3` 原理图。真实 EDA 工程写入、ERC/DRC、Gerber 仍在下一阶段。
+P1 的“原理图”是**逻辑 netlist + 可读网络视图 + 模型审查**，不是可直接制造的 EDA `.eprj3` 原理图。真实 EDA 工程写入、ERC/DRC、Gerber 仍在下一阶段。
 
 ## 设计文档
 

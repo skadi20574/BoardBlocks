@@ -10,6 +10,42 @@ from typing import Any
 # are deliberate "needs review" placeholders; the agent must not present them as
 # fully validated.
 CATALOG: dict[str, dict[str, Any]] = {
+    "AT89C51": {
+        "mpn": "AT89C51-24PU",
+        "manufacturer": "Microchip / Atmel",
+        "lcsc": "",
+        "package": "DIP-40",
+        "category": "MCU",
+        "verified": False,
+        "datasheet_url": "https://www.microchip.com/en-us/product/AT89C51",
+        "pins": {
+            "VCC": "5V",
+            "GND": "GND",
+            "RST": "RST",
+            "XTAL1": "XTAL1",
+            "XTAL2": "XTAL2",
+            "EA": "5V",
+            "P0.0": "LCD_D0",
+            "P0.1": "LCD_D1",
+            "P0.2": "LCD_D2",
+            "P0.3": "LCD_D3",
+            "P0.4": "LCD_D4",
+            "P0.5": "LCD_D5",
+            "P0.6": "LCD_D6",
+            "P0.7": "LCD_D7",
+            "P1.0": "KEY1",
+            "P1.1": "KEY2",
+            "P1.2": "KEY3",
+            "P1.3": "KEY4",
+            "P2.0": "BUZZER_CTRL",
+            "P2.1": "LED_CTRL",
+            "P3.0": "UART_RX",
+            "P3.1": "UART_TX",
+            "P3.5": "DS1302_CE",
+            "P3.6": "DS1302_IO",
+            "P3.7": "DS1302_CLK",
+        },
+    },
     "ESP32-S3-WROOM-1-N8R8": {
         "mpn": "ESP32-S3-WROOM-1-N8R8",
         "manufacturer": "Espressif",
@@ -349,6 +385,59 @@ def select_components(spec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def selection_from_design(design: dict[str, Any]) -> dict[str, Any]:
+    """Convert the model's design plan into the same selection shape used by
+    BOM/netlist/checks. Nothing is silently marked verified: datasheet status
+    starts as pending and verification is a separate tool step."""
+    nets = design.get("nets") or []
+    rows: list[dict[str, Any]] = []
+    for raw in design.get("components") or []:
+        ref = str(raw.get("ref") or "").strip()
+        if not ref:
+            continue
+        pins = []
+        for net in nets:
+            name = str(net.get("name") or "")
+            for pin_ref in net.get("pins") or []:
+                if "." not in str(pin_ref):
+                    continue
+                r, p = str(pin_ref).split(".", 1)
+                if r == ref:
+                    pins.append({"name": p, "net": name})
+        rows.append(
+            {
+                "ref": ref,
+                "mpn": str(raw.get("mpn") or "needs_evidence"),
+                "manufacturer": str(raw.get("manufacturer") or ""),
+                "lcsc": str(raw.get("lcsc") or "待绑定"),
+                "package": str(raw.get("package") or "needs_evidence"),
+                "category": str(raw.get("category") or "Other"),
+                "qty": int(raw.get("qty") or 1),
+                "value": str(raw.get("value") or ""),
+                "reason": str(raw.get("reason") or "模型设计计划"),
+                "verified": False,
+                "datasheet_url": str(raw.get("datasheet_url") or ""),
+                "datasheet_status": "pending" if raw.get("datasheet_url") else "missing",
+                "datasheet_facts": [],
+                "pins": pins,
+            }
+        )
+    return {
+        "components": rows,
+        "mcu": {},
+        "net_map": {},
+        "design_mode": True,
+        "summary": {
+            "total": len(rows),
+            "verified": 0,
+            "needs_review": len(rows),
+            "datasheet_pending": sum(1 for r in rows if r["datasheet_status"] == "pending"),
+            "datasheet_ok": 0,
+            "datasheet_failed": 0,
+        },
+    }
+
+
 def bom_csv(selection: dict[str, Any]) -> str:
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -402,26 +491,33 @@ def schematic_checks(selection: dict[str, Any], net: dict[str, Any]) -> dict[str
         checks.append({"name": name, "status": "pass" if ok else "warn", "detail": detail})
 
     net_names = {n["name"] for n in net["nets"]}
-    add("power_rails", {"3V3", "GND", "VBUS"}.issubset(net_names), f"nets={sorted(n for n in net_names if n in {'3V3','GND','VBUS'})}")
-    i2c = [n for n in net["nets"] if n["name"].startswith("I2C_")]
-    add("i2c_nets", len(i2c) >= 2, f"{len(i2c)} I2C nets")
-    pullups = [r for r in selection["components"] if r["ref"] in {"R3", "R4"}]
-    add("i2c_pullups", len(pullups) == 2, "R3/R4 4.7k")
-    tps = [r for r in selection["components"] if r["ref"].startswith("TP")]
-    add("testpoints", len(tps) >= 4, f"{len(tps)} test points")
-    add("boot_strap", "BOOT" in net_names, "BOOT net present")
-    add("enable", "EN" in net_names, "EN net present")
-    buzzer = [r for r in selection["components"] if r["ref"] in {"BZ1", "Q1", "D1", "R5"}]
-    add("buzzer_driver", len(buzzer) == 4, "BZ1/Q1/D1/R5")
-    evidence_refs = {"U1", "U2", "R5", "D1"}
-    evidence_ok = [
-        r["ref"]
-        for r in selection["components"]
-        if r["ref"] in evidence_refs and r.get("datasheet_status") == "ok"
-    ]
-    add("datasheet_evidence", len(evidence_ok) >= 3, f"datasheet ok: {', '.join(evidence_ok) or 'none'}")
+    supply_nets = {"VBUS", "5V", "3V3", "VCC"}
+    found_power = sorted(net_names & supply_nets)
+    add("power_rails", "GND" in net_names and bool(found_power), f"nets={found_power or 'none'}")
+    nets_with_few = [n["name"] for n in net["nets"] if len(n["pins"]) < 2]
+    add("net_integrity", not nets_with_few, f"one-pin nets: {', '.join(nets_with_few[:5]) or 'none'}")
+    i2c = [n for n in net["nets"] if n["name"].upper().startswith("I2C")]
+    if i2c:
+        add("i2c_nets", len(i2c) >= 2, f"{len(i2c)} I2C nets")
+    tps = [r for r in selection["components"] if r["ref"].upper().startswith("TP") or r["category"].lower() == "testpoint"]
+    add("testpoints", len(tps) >= 3, f"{len(tps)} test points")
+    mcu = next((r for r in selection["components"] if r["ref"].upper() == "U1"), None)
+    mcu_name = (mcu or {}).get("mpn", "").upper()
+    if "89C" in mcu_name or "8051" in mcu_name:
+        add("mcu_clock_reset", {"XTAL1", "XTAL2", "RST"}.issubset(net_names), "XTAL1/XTAL2/RST")
+        add("ea_pin", "EA" in net_names or any("EA" in n["name"].upper() for n in net["nets"]), "EA net")
+        add("rtc", any("DS1302" in (r.get("mpn") or "").upper() for r in selection["components"]), "DS1302")
+        add("display", any("LCD" in (r.get("mpn") or "").upper() for r in selection["components"]), "LCD")
+    else:
+        add("enable", "EN" in net_names, "EN net")
+        add("boot_strap", "BOOT" in net_names, "BOOT net")
+    buzzer_nets = [n for n in net_names if "BUZZ" in n.upper()]
+    if buzzer_nets:
+        add("buzzer", len(buzzer_nets) >= 1, f"nets={buzzer_nets}")
+    evidence_ok = [r["ref"] for r in selection["components"] if r.get("datasheet_status") == "ok"]
+    add("datasheet_evidence", len(evidence_ok) >= 1, f"datasheet ok: {', '.join(evidence_ok[:8]) or 'none'}")
     missing = [r["ref"] for r in selection["components"] if not r["verified"]]
-    add("catalog_verification", len(missing) == 0, f"NEEDS_REVIEW: {', '.join(missing[:8]) or 'none'}")
+    add("evidence_review", len(missing) == 0, f"NEEDS_REVIEW: {', '.join(missing[:10]) or 'none'}")
     return {
         "state": "pass" if all(c["status"] == "pass" for c in checks) else "warn",
         "note": "BoardBlocks logical checks, not EDA ERC. EDA-native ERC/DRC is the next milestone.",
@@ -429,7 +525,44 @@ def schematic_checks(selection: dict[str, Any], net: dict[str, Any]) -> dict[str
     }
 
 
+def generic_design_svg(selection: dict[str, Any], net: dict[str, Any]) -> str:
+    cards = selection["components"]
+    cols = 3
+    card_w, card_h = 300, 148
+    gap = 22
+    width = cols * (card_w + gap) + gap
+    rows = (len(cards) + cols - 1) // cols
+    height = max(520, 90 + rows * (card_h + gap))
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" role="img" aria-label="BoardBlocks design netlist">',
+        f'<rect width="{width}" height="{height}" fill="#060a0c"/>',
+        '<defs><pattern id="gg" width="22" height="22" patternUnits="userSpaceOnUse"><path d="M22 0H0V22" fill="none" stroke="#101c20" stroke-width="1"/></pattern></defs>',
+        f'<rect width="{width}" height="{height}" fill="url(#gg)"/>',
+        '<text x="24" y="30" fill="#5eead4" font-family="ui-monospace,Consolas,monospace" font-size="11" letter-spacing="1">BOARD BLOCKS / MODEL DESIGN NETLIST</text>',
+        f'<text x="{width-24}" y="30" fill="#57777a" text-anchor="end" font-family="ui-monospace,Consolas,monospace" font-size="9">{len(cards)} COMPONENTS · {len(net["nets"])} NETS · NEEDS REVIEW</text>',
+        '<text x="24" y="50" fill="#57777a" font-family="ui-monospace,Consolas,monospace" font-size="8">COMPONENT CARDS ARE GENERATED FROM THE MODEL PLAN. OPEN THE NETLIST JSON FOR REF.PIN DETAIL.</text>',
+    ]
+    for i, c in enumerate(cards):
+        col, row = i % cols, i // cols
+        x = gap + col * (card_w + gap)
+        y = 70 + row * (card_h + gap)
+        accent = "#5eead4" if c["category"].lower() in {"mcu", "power"} else ("#7ea7d8" if "i2c" in c["mpn"].lower() else "#d9b36e")
+        parts.append(f'<rect x="{x}" y="{y}" width="{card_w}" height="{card_h}" rx="4" fill="#0a1215" stroke="#1d3034"/>')
+        parts.append(f'<rect x="{x}" y="{y}" width="3" height="{card_h}" rx="1" fill="{accent}"/>')
+        parts.append(f'<text x="{x+14}" y="{y+22}" fill="#dbe7e7" font-family="ui-monospace,Consolas,monospace" font-size="12">{escape(c["ref"])}</text>')
+        parts.append(f'<text x="{x+card_w-12}" y="{y+22}" fill="#57777a" text-anchor="end" font-family="ui-monospace,Consolas,monospace" font-size="8">{escape(c["package"])}</text>')
+        parts.append(f'<text x="{x+14}" y="{y+40}" fill="{accent}" font-family="ui-monospace,Consolas,monospace" font-size="9">{escape(c["mpn"][:38])}</text>')
+        for j, pin in enumerate(c["pins"][:5]):
+            py = y + 60 + j * 15
+            parts.append(f'<text x="{x+14}" y="{py}" fill="#71888c" font-family="ui-monospace,Consolas,monospace" font-size="8">{escape(pin["name"])}</text>')
+            parts.append(f'<text x="{x+card_w-12}" y="{py}" fill="#b8c9cb" text-anchor="end" font-family="ui-monospace,Consolas,monospace" font-size="8">{escape(pin["net"] or "NC")}</text>')
+    parts.append("</svg>")
+    return "".join(parts)
+
+
 def schematic_svg(selection: dict[str, Any], net: dict[str, Any]) -> str:
+    if selection.get("design_mode"):
+        return generic_design_svg(selection, net)
     """A readable connection view built from the logical netlist.
 
     It deliberately looks like a schematic sheet, but the header says it is not

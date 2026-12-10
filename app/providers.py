@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 import time
 from dataclasses import dataclass, field
@@ -108,6 +109,69 @@ def demo_reply(text: str, project: dict[str, Any]) -> str:
         "我可以继续细化需求、换功能块、解释某个阶段，或者直接“开始生成”。"
         "当前是 P0 演示模式，重点看流程、阶段门和产物结构。"
     )
+
+
+async def complete_json(
+    system_prompt: str,
+    user_prompt: str,
+) -> tuple[dict[str, Any], str, dict[str, Any]]:
+    """Call the configured provider and require a JSON object result.
+
+    Returns (data, label, usage). On demo/no-key/invalid JSON, data contains
+    {"error": "..."} so the caller can fall back deterministically.
+    """
+    cfg = get_config()
+    if cfg.provider == "demo" or not cfg.api_key:
+        return {"error": "demo"}, "demo", {"tokens": None, "tok_per_s": None, "cache_hit": None, "model": "demo"}
+    url = cfg.base_url.rstrip("/") + "/chat/completions"
+    payload = {
+        "model": cfg.model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": 0.1,
+        "response_format": {"type": "json_object"},
+    }
+    try:
+        started = time.perf_counter()
+        async with httpx.AsyncClient(timeout=60) as client:
+            resp = await client.post(
+                url,
+                headers={"Authorization": f"Bearer {cfg.api_key}", "Content-Type": "application/json"},
+                json=payload,
+            )
+            resp.raise_for_status()
+            body = resp.json()
+            elapsed = max(0.001, time.perf_counter() - started)
+            text = body["choices"][0]["message"]["content"].strip()
+            if text.startswith("```"):
+                text = text.strip("`")
+                if text.lower().startswith("json"):
+                    text = text[4:].lstrip()
+            data = json.loads(text)
+            if not isinstance(data, dict):
+                raise ValueError("expected JSON object")
+            usage = body.get("usage") or {}
+            completion = int(usage.get("completion_tokens") or 0)
+            prompt_tokens = int(usage.get("prompt_tokens") or 0)
+            cached = usage.get("prompt_cache_hit_tokens")
+            cache_hit = round(float(cached) / prompt_tokens * 100, 1) if cached is not None and prompt_tokens else None
+            meta = {
+                "tokens": usage.get("total_tokens"),
+                "tok_per_s": round(completion / elapsed, 1) if completion else None,
+                "cache_hit": cache_hit,
+                "model": cfg.model,
+                "elapsed": round(elapsed, 3),
+            }
+            return data, f"{cfg.provider}:{cfg.model}", meta
+    except Exception as exc:  # noqa: BLE001
+        return {"error": f"{type(exc).__name__}: {str(exc)[:160]}"}, "error", {
+            "tokens": None,
+            "tok_per_s": None,
+            "cache_hit": None,
+            "model": cfg.model,
+        }
 
 
 async def chat(

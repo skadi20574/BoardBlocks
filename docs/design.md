@@ -271,6 +271,8 @@ approved → superseded (change)
 
 ## 5. MCU Adapter：通用，但不建大数据库
 
+> **不维护“支持的主控白名单”**。模型可以提出任意主控；Adapter 只负责拿资料、校验以及返回 `MCU_NOT_READY`。白名单会把 Agent 退化成预设选择器，和产品目标冲突。
+
 ### 5.1 契约
 
 ```text
@@ -587,12 +589,13 @@ ModelProvider:
 
 ```text
 Orchestrator（代码，不是模型）
+  ├─ Planning Agent（需求 → MCU/IO/电源/BOM/netlist）
   ├─ Intake Agent
   ├─ Librarian Agent
   ├─ Architect Agent
   ├─ Schematic Agent
   ├─ PCB Agent
-  ├─ Critic Agent
+  ├─ Critic Agent（sourcing/schematic 独立 review）
   └─ Bring-up Agent
 ```
 

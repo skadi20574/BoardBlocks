@@ -13,6 +13,15 @@ def test_parse_esp32_board() -> None:
     assert any(item["interface"] == "I2C" for item in spec["io"])
 
 
+def test_parse_at89c51_fallback() -> None:
+    spec = parse_spec("做一块以at89c51为主控的开发板，实现万年历以及闹钟秒表等功能")
+    assert spec["mcu"]["part"] == "AT89C51"
+    assert spec["mcu"]["supply"] == "5V"
+    assert any("DS1302" in item["device"] for item in spec["io"])
+    assert any("LCD1602" in item["device"] for item in spec["io"])
+    assert spec["power"]["rails"][0]["name"] == "5V"
+
+
 def test_parse_stm32_and_defaults() -> None:
     spec = parse_spec("STM32 最小系统板，USB-C 供电，两个 LED")
     assert spec["mcu"]["part"] == "STM32F103C8T6"

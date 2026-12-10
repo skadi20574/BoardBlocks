@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import eda, prompts, providers, runtime
+from . import agent, eda, prompts, providers, runtime
 from .demo import STAGES, build_artifacts, now_iso
 from .store import (
     get_project,
@@ -72,6 +72,39 @@ async def index() -> FileResponse:
 
 def _with_runtime(project: dict[str, Any]) -> dict[str, Any]:
     return {**project, "runtime": runtime.build(project)}
+
+
+def _artifact(aid: str, name: str, kind: str, content: Any, note: str = "") -> dict[str, Any]:
+    return {"id": aid, "name": name, "kind": kind, "content": content, "demo": False, "note": note}
+
+
+def _apply_meta(project: dict[str, Any], meta: dict[str, Any]) -> None:
+    stats = project.setdefault("stats", {})
+    if meta.get("tokens") is not None:
+        stats["tokens"] = int(stats.get("tokens") or 0) + int(meta["tokens"])
+    if meta.get("tok_per_s") is not None:
+        stats["tok_per_s"] = meta["tok_per_s"]
+    if meta.get("cache_hit") is not None:
+        stats["cache_hit"] = meta["cache_hit"]
+
+
+def _record_agent_run(project: dict[str, Any], stage: str, data: Any, meta: dict[str, Any], accepted: list[str] | None = None) -> None:
+    runs = project.setdefault("agent_runs", [])
+    runs.append(
+        {
+            "stage": stage,
+            "status": "error" if meta.get("error") else "ok",
+            "provider": meta.get("label", ""),
+            "model": meta.get("model", ""),
+            "tokens": meta.get("tokens"),
+            "tok_per_s": meta.get("tok_per_s"),
+            "cache_hit": meta.get("cache_hit"),
+            "error": meta.get("error", ""),
+            "accepted": accepted or [],
+            "at": now_iso(),
+            "result": data,
+        }
+    )
 
 
 @app.get("/api/health")
@@ -266,9 +299,73 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
     if not project:
         return
     try:
-        # Datasheet fetching is blocking I/O; keep the event loop responsive so
-        # the UI can still render stage progress while PDFs download.
-        artifacts = await asyncio.to_thread(build_artifacts, project["spec"], True)
+        live = get_project(project_id)
+        if not live:
+            return
+        live["status"] = "running"
+        live["current_stage"] = "intake"
+        live.setdefault("agent_runs", [])
+        stats = live.setdefault("stats", {})
+        stats["rounds"] = int(stats.get("rounds") or 0) + 1
+        save_project(live)
+
+        # 1) Model plans the design from the user description. No whitelist:
+        # model output is accepted as a design draft, then validated by tools
+        # and datasheet evidence downstream.
+        plan_data, plan_meta = await agent.plan(live)
+        live = get_project(project_id) or live
+        accepted: list[str] = []
+        if plan_data:
+            live["spec"], accepted = agent.apply_plan(live["spec"], plan_data)
+            _apply_meta(live, plan_meta)
+            _record_agent_run(live, "plan", plan_data, plan_meta, accepted)
+            mcu = live["spec"].get("mcu", {})
+            live.setdefault("messages", []).append(
+                {
+                    "role": "assistant",
+                    "content": (
+                        f"规划 Agent（{plan_meta.get('label', 'model')}）已完成："
+                        f"主控 {mcu.get('part', 'unknown')}，"
+                        f"器件 {len(live['spec'].get('design', {}).get('components', []))} 个，"
+                        f"网络 {len(live['spec'].get('design', {}).get('nets', []))} 个。"
+                        "产物见 intake/agent_plan.json；下一步由 datasheet 和工具校验。"
+                    ),
+                    "at": now_iso(),
+                    "provider": plan_meta.get("label", ""),
+                }
+            )
+            save_project(live)
+        else:
+            _record_agent_run(live, "plan", None, plan_meta)
+            live.setdefault("messages", []).append(
+                {
+                    "role": "assistant",
+                    "content": f"规划模型调用失败：{plan_meta.get('error', 'unknown')}。已保留确定性兜底，不会伪造模型结果。",
+                    "at": now_iso(),
+                    "provider": "error",
+                }
+            )
+            save_project(live)
+
+        # 2) Datasheet fetching is blocking I/O; keep the event loop responsive
+        # so the UI can still render stage progress while PDFs download.
+        artifacts = await asyncio.to_thread(build_artifacts, live["spec"], True)
+        artifacts.setdefault("intake", []).append(
+            _artifact(
+                "agent_plan",
+                "agent_plan.json",
+                "json",
+                {
+                    "provider": plan_meta.get("label", ""),
+                    "model": plan_meta.get("model", ""),
+                    "accepted": accepted,
+                    "error": plan_meta.get("error", ""),
+                    "plan": plan_data,
+                },
+                "模型规划结果；后续由 datasheet/netlist 工具校验，不是免检结论。",
+            )
+        )
+
         for stage in STAGES:
             live = get_project(project_id)
             if not live:
@@ -280,8 +377,55 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
             live["current_stage"] = stage["id"]
             live["status"] = "running"
             save_project(live)
-            await asyncio.sleep(0.55)
+            await asyncio.sleep(0.45)
             stage_artifacts = artifacts.get(stage["id"], [])
+
+            # 3) Model reviews the two stages where a second look matters most.
+            if stage["id"] in {"sourcing", "schematic"} and plan_data:
+                payload: dict[str, Any] = {"summary": live["spec"].get("mcu")}
+                if stage["id"] == "sourcing":
+                    payload["components"] = live["spec"].get("design", {}).get("components", [])[:40]
+                    payload["datasheets"] = next(
+                        (a["content"] for a in stage_artifacts if a["id"] == "datasheet_facts"), {}
+                    )
+                else:
+                    payload["netlist"] = next(
+                        (a["content"] for a in stage_artifacts if a["id"] == "schematic_netlist"), {}
+                    )
+                    payload["checks"] = next(
+                        (a["content"] for a in stage_artifacts if a["id"] == "schematic_checks"), {}
+                    )
+                review_data, review_meta = await agent.review(stage["id"], live, payload)
+                _apply_meta(live, review_meta)
+                _record_agent_run(live, f"{stage['id']}.review", review_data, review_meta)
+                review = review_data or {}
+                live.setdefault("messages", []).append(
+                    {
+                        "role": "assistant",
+                        "content": (
+                            f"{stage['title']}审查 Agent（{review_meta.get('label', 'model')}）完成："
+                            f"{str(review.get('summary') or review_meta.get('error') or '无摘要')[:240]}"
+                            f"；问题 {len(review.get('issues') or [])} 条。见 agent_review.json。"
+                        ),
+                        "at": now_iso(),
+                        "provider": review_meta.get("label", ""),
+                    }
+                )
+                stage_artifacts.append(
+                    _artifact(
+                        "agent_review",
+                        "agent_review.json",
+                        "json",
+                        {
+                            "provider": review_meta.get("label", ""),
+                            "model": review_meta.get("model", ""),
+                            "error": review_meta.get("error", ""),
+                            "review": review_data,
+                        },
+                        "模型独立审查；只作证据，不替代工具检查。",
+                    )
+                )
+
             live["artifacts"][stage["id"]] = stage_artifacts
             stage_obj["artifacts"] = [a["id"] for a in stage_artifacts]
             stage_obj["status"] = "done"

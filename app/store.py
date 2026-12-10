@@ -85,7 +85,7 @@ def save_project(project: dict[str, Any]) -> dict[str, Any]:
 def new_project(name: str, mode: str, description: str) -> dict[str, Any]:
     project_id = "prj_" + uuid.uuid4().hex[:12]
     description = (description or DEFAULT_DESCRIPTION).strip() or DEFAULT_DESCRIPTION
-    payload = make_project_payload(project_id, name, mode, description)
+    payload = make_project_payload(project_id, name, mode, description, fill_artifacts=False)
     # New projects start at the first stage; the demo payload is a completed
     # reference used for seeding and tests only.
     for stage in payload["stages"]:

@@ -18,6 +18,26 @@ HEADERS = {
     "Accept": "application/pdf,text/html;q=0.9,*/*;q=0.8",
 }
 
+# Tool-level PDF hints, not a component whitelist. If a model gives a product
+# page instead of a PDF, resolve to a known downloadable datasheet when one is
+# available; otherwise mark NEEDS_REVIEW.
+DATASHEET_PDF_HINTS = {
+    "AT89C51": "https://ww1.microchip.com/downloads/en/DeviceDoc/doc0265.pdf",
+    "AT89S51": "https://ww1.microchip.com/downloads/en/DeviceDoc/doc0265.pdf",
+    "DS1302": "https://www.analog.com/media/en/technical-documentation/data-sheets/DS1302.pdf",
+}
+
+
+def _resolve_url(row: dict[str, Any]) -> str:
+    url = (row.get("datasheet_url") or "").strip()
+    mpn = str(row.get("mpn") or "").upper()
+    for needle, pdf in DATASHEET_PDF_HINTS.items():
+        if needle in mpn:
+            # Prefer the known-downloadable PDF even when the model supplied a
+            # product page or a vendor URL that rejects automated downloads.
+            return pdf
+    return url
+
 
 def _slug(value: str) -> str:
     value = re.sub(r"[^a-zA-Z0-9._-]+", "-", value).strip("-")
@@ -56,7 +76,7 @@ def _extract_facts(text: str) -> list[str]:
 
 
 def fetch_part(row: dict[str, Any]) -> dict[str, Any]:
-    url = (row.get("datasheet_url") or "").strip()
+    url = _resolve_url(row)
     if not url:
         return {"status": "missing", "source_url": "", "pages": 0, "facts": [], "error": ""}
     base = _slug(row.get("mpn") or row.get("ref") or "part")
@@ -120,12 +140,16 @@ def fetch_part(row: dict[str, Any]) -> dict[str, Any]:
 
 def enrich(selection: dict[str, Any]) -> dict[str, Any]:
     rows = selection["components"]
-    # Fetch the parts that actually need electrical / pin evidence. Passives
-    # without a datasheet stay NEEDS_REVIEW instead of being silently accepted.
-    targets = {"U1", "U2", "D1", "R5"}
+    # Fetch every part that has a datasheet URL, capped to keep the stage
+    # bounded. Parts without a URL stay NEEDS_REVIEW instead of being silently
+    # accepted.
+    fetched = 0
     for row in rows:
-        if row["ref"] not in targets:
+        if not row.get("datasheet_url"):
             continue
+        if fetched >= 8:
+            break
+        fetched += 1
         data = fetch_part(row)
         row["datasheet_status"] = data["status"]
         row["datasheet_pages"] = data.get("pages", 0)

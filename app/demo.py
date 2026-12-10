@@ -15,6 +15,7 @@ from .components import (
     schematic_md,
     schematic_svg,
     select_components,
+    selection_from_design,
     selection_md,
 )
 
@@ -92,16 +93,106 @@ def _clean_text(s: str) -> str:
     return re.sub(r"\s+", " ", s or "").strip()
 
 
+def _parse_8051_spec(text: str, width: float, height: float, layers: int) -> dict[str, Any]:
+    return {
+        "description": text,
+        "mcu": {
+            "part": "AT89C51",
+            "family": "8051",
+            "vendor": "Microchip / Atmel",
+            "package": "DIP-40",
+            "pin_count": 40,
+            "supply": "5V",
+            "datasheet_url": "https://www.microchip.com/en-us/product/AT89C51",
+            "reason": "用户指定 8051 主控；5V 器件，需要晶振、复位、EA 与编程接口。",
+        },
+        "io": [
+            {
+                "device": "DS1302 RTC",
+                "interface": "3-wire",
+                "voltage": "5V",
+                "pins": ["P3.5/CE", "P3.6/IO", "P3.7/SCLK"],
+                "notes": "万年历/闹钟时间基准；32.768kHz 晶振。",
+            },
+            {
+                "device": "LCD1602",
+                "interface": "并行 4-bit",
+                "voltage": "5V",
+                "pins": ["P0.4-D4", "P0.5-D5", "P0.6-D6", "P0.7-D7", "P2.2/RS", "P2.3/E"],
+                "notes": "显示时间/闹钟/秒表；对比度电位器。",
+            },
+            {
+                "device": "按键 ×4",
+                "interface": "GPIO",
+                "voltage": "5V",
+                "pins": ["P1.0", "P1.1", "P1.2", "P1.3"],
+                "notes": "设置/加/减/模式；10k 上拉。",
+            },
+            {
+                "device": "有源蜂鸣器",
+                "interface": "GPIO",
+                "voltage": "5V",
+                "pins": ["P2.0"],
+                "notes": "闹钟/按键提示；低边三极管驱动。",
+            },
+            {
+                "device": "状态 LED",
+                "interface": "GPIO",
+                "voltage": "5V",
+                "pins": ["P2.1"],
+                "notes": "运行指示。",
+            },
+        ],
+        "board": {
+            "width": width,
+            "height": height,
+            "unit": "mm",
+            "layers": layers,
+            "shape": "rounded_rect",
+            "cornerRadius": 4,
+            "holes": [
+                {"x": 3.5, "y": 3.5, "d": 3.2, "plated": False, "label": "M3"},
+                {"x": width - 3.5, "y": 3.5, "d": 3.2, "plated": False, "label": "M3"},
+                {"x": 3.5, "y": height - 3.5, "d": 3.2, "plated": False, "label": "M3"},
+                {"x": width - 3.5, "y": height - 3.5, "d": 3.2, "plated": False, "label": "M3"},
+            ],
+            "slots": [
+                {"x": max(10, width / 2 - 10), "y": 2, "w": 20, "h": 5, "r": 2.5, "label": "20×5 开槽"}
+            ],
+        },
+        "power": {
+            "input": "USB-C 5V",
+            "rails": [
+                {"name": "5V", "source": "USB-C VBUS → 保险丝", "load": "AT89C51 / LCD1602 / DS1302 / 蜂鸣器", "budget": "500mA"},
+            ],
+            "protection": ["自恢复保险丝 500mA", "TVS/ESD", "晶振/复位走线短"],
+            "decoupling": ["10uF + 100nF 每个电源入口", "100nF 每个 MCU 电源脚", "DS1302/LCD 就近 100nF"],
+        },
+        "testpoints": [
+            {"id": "TP1", "net": "VBUS", "expected": "5.0V", "purpose": "输入电源"},
+            {"id": "TP2", "net": "GND", "expected": "0V", "purpose": "地参考"},
+            {"id": "TP3", "net": "RST", "expected": "5V 复位释放", "purpose": "复位"},
+            {"id": "TP4", "net": "DS1302_CLK", "expected": "时钟脉冲", "purpose": "RTC 时钟"},
+            {"id": "TP5", "net": "DS1302_IO", "expected": "数据", "purpose": "RTC 数据"},
+            {"id": "TP6", "net": "DS1302_CE", "expected": "片选", "purpose": "RTC 片选"},
+        ],
+    }
+
+
 def parse_spec(description: str) -> dict[str, Any]:
     text = _clean_text(description)
     low = text.lower()
+    is_8051 = any(k in low for k in ("at89", "89c51", "89s51", "8051"))
 
     m = re.search(r"(\d+(?:\.\d+)?)\s*(?:mm)?\s*[x×*]\s*(\d+(?:\.\d+)?)", text, re.I)
-    width = float(m.group(1)) if m else 50.0
+    width = float(m.group(1)) if m else (70.0 if is_8051 else 50.0)
     height = float(m.group(2)) if m else 50.0
 
     layers_match = re.search(r"(\d+)\s*层", text)
     layers = int(layers_match.group(1)) if layers_match else 2
+
+    if is_8051:
+        return _parse_8051_spec(text, width, height, layers)
 
     if "stm32" in low:
         mcu = {
@@ -373,29 +464,46 @@ def _schematic_svg(spec: dict[str, Any]) -> str:
 
 
 def _power_svg(spec: dict[str, Any]) -> str:
+    rails = spec.get("power", {}).get("rails") or []
+    height = max(240, 110 + len(rails) * 86)
     parts = [
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 620 220" role="img" aria-label="Power tree">',
-        '<rect width="620" height="220" fill="#0d131a"/>',
-        '<text x="20" y="24" fill="#8fa3b5" font-family="ui-monospace,Consolas,monospace" font-size="10">POWER TREE · P0 PREVIEW</text>',
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 {height}" role="img" aria-label="Power tree">',
+        f'<rect width="760" height="{height}" fill="#060a0c"/>',
+        '<defs><pattern id="pg" width="20" height="20" patternUnits="userSpaceOnUse"><path d="M20 0H0V20" fill="none" stroke="#101c20" stroke-width="1"/></pattern></defs>',
+        f'<rect width="760" height="{height}" fill="url(#pg)"/>',
+        '<text x="22" y="26" fill="#5eead4" font-family="ui-monospace,Consolas,monospace" font-size="10" letter-spacing="1">POWER TREE · MODEL PLAN</text>',
+        f'<text x="738" y="26" fill="#57777a" text-anchor="end" font-family="ui-monospace,Consolas,monospace" font-size="9">{escape(str(spec.get("power", {}).get("input", "")))}</text>',
     ]
-    nodes = [
-        (30, 70, 120, 54, "USB-C 5V", "#5eead4"),
-        (210, 70, 120, 54, "Fuse + TVS", "#78909c"),
-        (390, 40, 170, 54, "AMS1117-3.3", "#5eead4"),
-        (390, 120, 170, 54, "5V LOAD", "#8fb8c0"),
-    ]
+    nodes = [(30, 70, 160, 58, str(spec.get("power", {}).get("input", "INPUT")), "#5eead4")]
+    nodes.append((220, 70, 140, 58, "FUSE + TVS", "#78909c"))
+    for i, rail in enumerate(rails):
+        y = 40 + i * 86
+        label = f'{rail.get("name", "RAIL")} · {rail.get("budget", "")}'
+        color = "#7ea7d8" if "3V3" in str(rail.get("name")) else "#5eead4"
+        nodes.append((420, y, 300, 58, label, color))
     for x, y, w, h, label, color in nodes:
-        parts.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="8" fill="{color}18" stroke="{color}" stroke-width="1.2"/>')
-        parts.append(f'<text x="{x+w/2}" y="{y+h/2}" fill="{color}" font-family="ui-monospace,Consolas,monospace" font-size="12" text-anchor="middle" dominant-baseline="middle">{escape(label)}</text>')
-    for x1, y1, x2, y2 in [(150, 97, 210, 97), (330, 97, 390, 67), (330, 97, 390, 147)]:
-        parts.append(f'<path d="M{x1} {y1} H{(x1+x2)/2} V{y2} H{x2}" fill="none" stroke="#40515f" stroke-width="1.6"/>')
-    parts.append('<text x="390" y="200" fill="#5b6b78" font-family="ui-monospace,Consolas,monospace" font-size="10">3V3 rail: MCU / OLED / sensor / buzzer</text>')
+        parts.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="4" fill="{color}18" stroke="{color}" stroke-width="1.2"/>')
+        parts.append(f'<text x="{x+w/2}" y="{y+h/2}" fill="{color}" font-family="ui-monospace,Consolas,monospace" font-size="10" text-anchor="middle" dominant-baseline="middle">{escape(label)}</text>')
+    for i in range(len(rails)):
+        y = 69 + i * 86
+        parts.append(f'<path d="M360 99 H390 V{y} H420" fill="none" stroke="#40515f" stroke-width="1.5"/>')
+    parts.append('<text x="30" y="170" fill="#57777a" font-family="ui-monospace,Consolas,monospace" font-size="8">Rails are model-planned; budgets still require datasheet/current calculation.</text>')
     parts.append("</svg>")
     return "".join(parts)
 
 
 def build_artifacts(spec: dict[str, Any], fetch_datasheets: bool = False) -> dict[str, list[dict[str, Any]]]:
-    selection = select_components(spec)
+    design = spec.get("design")
+    if design and design.get("components") and design.get("nets"):
+        selection = selection_from_design(design)
+    else:
+        # The deterministic fallback only knows the two example profiles. For
+        # any other MCU, the model must provide a component/netlist plan; do not
+        # silently substitute ESP32 when the user asked for something else.
+        part = (spec.get("mcu") or {}).get("part", "")
+        if part not in {"ESP32-S3-WROOM-1-N8R8", "STM32F103C8T6"}:
+            raise ValueError(f"MCU_NOT_READY: no plan supplied for {part or 'unknown MCU'}")
+        selection = select_components(spec)
     if fetch_datasheets:
         selection = datasheets.enrich(selection)
     net = netlist(selection)
@@ -703,16 +811,22 @@ def _fault_md(spec: dict[str, Any]) -> str:
 """
 
 
-def make_project_payload(project_id: str, name: str, mode: str, description: str) -> dict[str, Any]:
+def make_project_payload(
+    project_id: str,
+    name: str,
+    mode: str,
+    description: str,
+    fill_artifacts: bool = True,
+) -> dict[str, Any]:
     spec = parse_spec(description)
-    artifacts = build_artifacts(spec)
+    artifacts = build_artifacts(spec) if fill_artifacts else {}
     stages = []
     for i, stage in enumerate(STAGES):
         stages.append(
             {
                 **stage,
-                "status": "done",
-                "artifacts": [a["id"] for a in artifacts.get(stage["id"], [])],
+                "status": "done" if fill_artifacts else "pending",
+                "artifacts": [a["id"] for a in artifacts.get(stage["id"], [])] if fill_artifacts else [],
             }
         )
     return {
@@ -722,8 +836,8 @@ def make_project_payload(project_id: str, name: str, mode: str, description: str
         "description": description,
         "created_at": now_iso(),
         "updated_at": now_iso(),
-        "status": "done",
-        "current_stage": "bringup",
+        "status": "done" if fill_artifacts else "draft",
+        "current_stage": "bringup" if fill_artifacts else "intake",
         "running": False,
         "demo": True,
         "spec": spec,
