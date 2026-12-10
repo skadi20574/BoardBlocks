@@ -162,9 +162,9 @@ function renderStage() {
   if (p.running) {
     actions.push(`<button class="btn" disabled>生成中…</button>`);
   } else if (p.status === "draft" || p.status === "failed") {
-    actions.push(`<button class="btn primary" id="runBtn">生成方案</button>`);
+    actions.push(`<button class="btn primary" id="runBtn">生成到原理图</button>`);
   } else if (p.status === "done") {
-    actions.push(`<button class="btn primary" id="rerunBtn">重新生成</button>`);
+    actions.push(`<button class="btn primary" id="rerunBtn">重新生成到原理图</button>`);
   }
   if (stage.status === "done") {
     actions.push(`<button class="btn ghost" id="approveBtn">通过本阶段</button>`);
@@ -262,7 +262,7 @@ function renderArtifacts() {
   $("#artifactCount").textContent = `${artifacts.length} file${artifacts.length === 1 ? "" : "s"}`;
   if (!artifacts.length) {
     tabs.innerHTML = "";
-    view.innerHTML = `<div class="empty"><div class="empty-mark">＋</div><p>本阶段还没有产物</p><small>点击“生成方案”或等待阶段完成</small></div>`;
+    view.innerHTML = `<div class="empty"><div class="empty-mark">＋</div><p>本阶段还没有产物</p><small>点击“生成到原理图”或等待阶段完成</small></div>`;
     note.textContent = "";
     return;
   }
@@ -287,7 +287,17 @@ function renderArtifact(artifact, view, note) {
   const content = artifact.content;
   const kind = artifact.kind;
   if (kind === "svg") {
-    view.innerHTML = content || "";
+    const wide = artifact.id === "schematic_svg" || artifact.id === "board_svg";
+    view.innerHTML = `<div class="svg-scroll ${wide ? "wide" : ""}">${content || ""}</div>`;
+    const svg = view.querySelector("svg");
+    if (svg) {
+      svg.style.cursor = "zoom-in";
+      svg.title = "点击打开原图";
+      svg.addEventListener("click", () => {
+        const raw = `/api/projects/${encodeURIComponent(state.project.id)}/artifacts/${encodeURIComponent(artifact.id)}/raw`;
+        window.open(raw, "_blank", "noopener");
+      });
+    }
   } else if (kind === "json") {
     view.innerHTML = `<pre>${esc(JSON.stringify(content, null, 2))}</pre>`;
   } else if (kind === "csv") {
@@ -299,6 +309,8 @@ function renderArtifact(artifact, view, note) {
   }
   note.innerHTML = `
     <span>${esc(artifact.note || "")}</span>
+    <a href="/api/projects/${encodeURIComponent(state.project.id)}/artifacts/${encodeURIComponent(artifact.id)}/raw"
+       target="_blank" rel="noopener" style="float:right;margin-left:12px">打开原图</a>
     <a href="/api/projects/${encodeURIComponent(state.project.id)}/artifacts/${encodeURIComponent(artifact.id)}/download"
        target="_blank" rel="noopener" style="float:right">下载 ${esc(artifact.name)}</a>`;
 }
@@ -419,7 +431,7 @@ async function createProject() {
     await refreshProjects();
     state.projects.unshift({ id: project.id, name: project.name, mode: project.mode, status: project.status, current_stage: project.current_stage });
     await selectProject(project.id);
-    toast("项目已创建，开始生成方案");
+    toast("项目已创建，开始生成到原理图");
     await runProject();
   } catch (err) {
     toast(`创建失败：${err.message}`);
@@ -429,7 +441,10 @@ async function createProject() {
 async function runProject() {
   if (!state.project) return;
   try {
-    const res = await api(`/api/projects/${encodeURIComponent(state.project.id)}/run`, { method: "POST", body: JSON.stringify({ rerun: true }) });
+    const res = await api(`/api/projects/${encodeURIComponent(state.project.id)}/run`, {
+      method: "POST",
+      body: JSON.stringify({ rerun: true, until: "schematic" }),
+    });
     state.project = res.project || state.project;
     renderAll();
     startPolling();
@@ -522,13 +537,22 @@ async function sendMessage(text) {
   }
 }
 
+function storageLabel(settings) {
+  if (settings.storage === "windows-dpapi") return "Windows DPAPI（绑定当前 Windows 用户）";
+  if (settings.storage === "file-0600") return "本地文件 0600（非 Windows 开发回退）";
+  return settings.storage || "本地";
+}
+
 function openSettings() {
   const s = state.settings || {};
   $("#providerSelect").value = s.provider || "demo";
   $("#baseUrl").value = s.base_url || "https://api.deepseek.com";
   $("#modelName").value = s.model || "deepseek-chat";
   $("#apiKey").value = "";
-  $("#apiKey").placeholder = s.has_key ? "已配置；留空表示不修改" : "只保存在当前进程内存，不写入项目";
+  $("#apiKey").placeholder = s.has_key ? "已配置；留空表示不修改" : "输入你的模型 API Key";
+  const persistence = s.persisted ? "已持久化，重启/升级不清除" : "尚未持久化";
+  const error = s.credential_error ? `；解密失败：${s.credential_error}` : "";
+  $("#storageHint").textContent = `Key 存储：${storageLabel(s)}；${persistence}${error}。不写入项目或 Git。`;
   $("#settingsModal").hidden = false;
 }
 
@@ -561,7 +585,7 @@ async function saveSettings(clear = false) {
     }
     $("#settingsModal").hidden = true;
     renderAll();
-    toast(clear ? "Key 已清空" : "模型设置已更新");
+    toast(clear ? "Key 已清空" : "模型设置已加密保存");
   } catch (err) {
     toast(`保存失败：${err.message}`);
   }

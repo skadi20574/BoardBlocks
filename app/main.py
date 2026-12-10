@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import eda, providers, runtime
+from . import eda, prompts, providers, runtime
 from .demo import STAGES, build_artifacts, now_iso
 from .store import (
     get_project,
@@ -50,6 +50,7 @@ class MessageIn(BaseModel):
 
 class RunIn(BaseModel):
     rerun: bool = True
+    until: str | None = "schematic"
 
 
 class ApproveIn(BaseModel):
@@ -127,9 +128,12 @@ async def run(project_id: str, data: RunIn | None = None) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="project not found")
     if project.get("running"):
         return {"ok": False, "message": "项目正在生成", "project": _with_runtime(project)}
+    until = (data.until if data else "schematic") or None
+    if until and until not in {s["id"] for s in STAGES}:
+        raise HTTPException(status_code=400, detail=f"unknown stage: {until}")
     reset_for_run(project)
     save_project(project)
-    task = asyncio.create_task(_run_project(project_id))
+    task = asyncio.create_task(_run_project(project_id, until))
     _TASKS.add(task)
     task.add_done_callback(_TASKS.discard)
     return {"ok": True, "message": "已开始生成", "project": _with_runtime(project)}
@@ -183,16 +187,17 @@ async def message(project_id: str, data: MessageIn) -> dict[str, Any]:
             project["running"] = True
             project["status"] = "running"
             save_project(project)
-            task = asyncio.create_task(_run_project(project_id))
+            task = asyncio.create_task(_run_project(project_id, "schematic"))
             _TASKS.add(task)
             task.add_done_callback(_TASKS.discard)
-            reply = "开始生成。这是本地控制指令，不消耗模型 token；设计问答仍会走 DeepSeek。你会看到 8 个阶段依次点亮，原理图和 PCB 目前是 P0 预览，真实 EDA 写入在 P1 接入。"
+            reply = "开始生成。这是本地控制指令，不消耗模型 token；设计问答仍会走 DeepSeek。流程会依次点亮需求、主控、IO、电源、选型、原理图，并在原理图阶段停下。"
         else:
             reply = "已经在生成了，右侧阶段轨会实时更新。"
         label = "local"
     else:
         history = [{"role": m["role"], "content": m["content"]} for m in project["messages"][-12:]]
-        reply, label, meta = await providers.chat(history, project)
+        system_prompt = prompts.for_stage(project.get("current_stage"))
+        reply, label, meta = await providers.chat(history, project, system_prompt)
 
     if meta:
         if meta.get("tokens") is not None:
@@ -256,12 +261,14 @@ def _find_artifact(project: dict[str, Any], artifact_id: str) -> dict[str, Any] 
     return None
 
 
-async def _run_project(project_id: str) -> None:
+async def _run_project(project_id: str, until_stage: str | None = None) -> None:
     project = get_project(project_id)
     if not project:
         return
     try:
-        artifacts = build_artifacts(project["spec"])
+        # Datasheet fetching is blocking I/O; keep the event loop responsive so
+        # the UI can still render stage progress while PDFs download.
+        artifacts = await asyncio.to_thread(build_artifacts, project["spec"], True)
         for stage in STAGES:
             live = get_project(project_id)
             if not live:
@@ -281,11 +288,13 @@ async def _run_project(project_id: str) -> None:
             stats = live.setdefault("stats", {})
             stats["steps"] = int(stats.get("steps") or 0) + 1
             save_project(live)
+            if until_stage and stage["id"] == until_stage:
+                break
         live = get_project(project_id)
         if live:
             live["status"] = "done"
             live["running"] = False
-            live["current_stage"] = "bringup"
+            live["current_stage"] = until_stage or "bringup"
             save_project(live)
     except Exception:
         live = get_project(project_id)

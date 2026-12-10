@@ -223,11 +223,14 @@ devboard.flow
 | 1 | MCU Select | 需求、偏好 | `mcu_choice.json`、`mcu_model.json` | MCU Ready |
 | 2 | IO Inventory | 用户设备描述 | `io_map.json`、`pin_plan.json`、电源预算 | 引脚/电压/电流确认 |
 | 3 | Power Plan | IO/MCU | `power_tree.json`、保护/去耦/限流 | 电源预算通过 |
-| 4 | Schematic | 上述产物 | `.eprj3`、`erc.json`、TP/0Ω、截图 | ERC + Critic + 用户 |
-| 5 | PCB | 原理图/板框 | `.eprj3`、`drc.json`、叠层、截图 | DRC + 连通性 + 用户 |
-| 6 | Fabrication | PCB | Gerber、钻孔、PnP、BOM、STEP | 制造包检查 |
-| 7 | Bring-up | 设计 | `test_plan.json`、`fault_tree.json` | 测试计划确认 |
-| 8 | Change | 变更请求 | 影响分析、diff、新版本 | 用户确认 |
+| 4 | Sourcing | 架构/IO/电源 | `bom.csv`、`selection.json`、`datasheet_facts.json` | 选型证据 + NEEDS_REVIEW |
+| 5 | Schematic | 选型/netlist | `schematic.netlist.json`、`schematic.svg`、`schematic_checks.json` | 逻辑检查 + 用户 |
+| 6 | PCB | 原理图/板框 | `.eprj3`、`drc.json`、叠层、截图 | DRC + 连通性 + 用户 |
+| 7 | Fabrication | PCB | Gerber、钻孔、PnP、BOM、STEP | 制造包检查 |
+| 8 | Bring-up | 设计 | `test_plan.json`、`fault_tree.json` | 测试计划确认 |
+| 9 | Change | 变更请求 | 影响分析、diff、新版本 | 用户确认 |
+
+> P1 实际执行到 **Schematic** 结束：生成逻辑 netlist 和可读网络视图；EDA `.eprj3` 写入、ERC/DRC 是下一阶段。
 
 ### 4.3 阶段门
 
@@ -556,10 +559,13 @@ ModelProvider:
 
 ### 9.3 Key 管理
 
-- 第一版：本地配置文件/环境变量 + UI 掩码输入；权限 600。
-- 进阶：系统 keyring / 加密存储。
-- 永不写入日志、产物、Git。
+- 存储位置：`%LOCALAPPDATA%\BoardBlocks\settings.json`（Windows；与安装目录分离，升级不清除）。
+- 加密：Windows DPAPI（`CryptProtectData` / `CryptUnprotectData`），绑定当前 Windows 用户；文件权限 600。
+- 非 Windows 开发回退：`file-0600`，UI 明确标注“非加密回退”，不冒充 DPAPI。
+- 只存密文；API 只返回 `has_key`、`storage`、`persisted`，不返回 Key。
+- 永不写入日志、项目产物、Git。
 - 每次运行记录 provider/model/version/usage，不记录 Key。
+- 参考原则：DSH 把凭证放在用户目录 `~/.dsh/.credentials.yaml`，与安装目录分离；BoardBlocks 同样把配置放在用户目录，并额外使用 OS 级加密。
 
 ### 9.4 模型分工
 
@@ -890,11 +896,11 @@ boardblocks/
 
 1. 第一个 MCU Adapter：ESP32-S3 还是 STM32F103？
 2. 第一版 Provider：DeepSeek + OpenAI-compatible，还是只做 DeepSeek？
-3. Key 存储：本地配置文件/环境变量，还是系统 keyring？
+3. Key 存储：已决定使用 Windows DPAPI + 用户目录（`%LOCALAPPDATA%\BoardBlocks`）；非 Windows 仅开发回退。
 4. 模块分发：本地目录优先，还是做 registry？
 5. WebUI：React 前端 + FastAPI，还是先服务端渲染？
 
-建议默认：ESP32-S3、DeepSeek + OpenAI-compatible、keyring（本地 fallback）、本地模块目录、React + FastAPI。
+建议默认：ESP32-S3、DeepSeek + OpenAI-compatible、Windows DPAPI、本地模块目录、React + FastAPI。
 
 ---
 

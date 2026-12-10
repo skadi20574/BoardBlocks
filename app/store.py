@@ -100,8 +100,8 @@ def new_project(name: str, mode: str, description: str) -> dict[str, Any]:
             "role": "assistant",
             "content": (
                 f"收到。你要做的是：{description[:160]}\n\n"
-                "我会先把它拆成需求、主控、IO、电源、原理图、PCB、制造包和上电测试。"
-                "当前 P0 先验证流程、阶段门和 WebUI；点击“生成方案”可以看完整演示。"
+                "我会先把它拆成需求、主控、IO、电源、选型、原理图、PCB、制造包和上电测试。"
+                "当前先跑到原理图：选型查 datasheet，原理图生成逻辑 netlist 和检查结果。"
             ),
             "at": now_iso(),
         }
@@ -135,12 +135,13 @@ def seed_demo() -> dict[str, Any]:
             "beginner",
             DEFAULT_DESCRIPTION,
         )
+        keep = {"intake", "mcu", "io", "power", "sourcing", "schematic"}
         payload["status"] = "done"
-        payload["current_stage"] = "bringup"
+        payload["current_stage"] = "schematic"
         payload["demo"] = True
         payload["stats"] = {
             "rounds": 1,
-            "steps": len(STAGES),
+            "steps": len(keep),
             "tokens": None,
             "tok_per_s": None,
             "cache_hit": None,
@@ -149,9 +150,10 @@ def seed_demo() -> dict[str, Any]:
         payload["stages"] = [
             {
                 **stage,
-                "status": "done",
-                "artifacts": [a["id"] for a in payload["artifacts"].get(stage["id"], [])],
+                "status": "done" if stage["id"] in keep else "pending",
+                "artifacts": [a["id"] for a in payload["artifacts"].get(stage["id"], [])] if stage["id"] in keep else [],
             }
             for stage in STAGES
         ]
+        payload["artifacts"] = {k: v for k, v in payload["artifacts"].items() if k in keep}
         return save_project(payload)

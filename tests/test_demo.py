@@ -23,14 +23,25 @@ def test_parse_stm32_and_defaults() -> None:
 def test_artifacts_cover_all_stages() -> None:
     spec = parse_spec("ESP32-S3 I2C OLED 蜂鸣器 LED 按键 50x50")
     artifacts = build_artifacts(spec)
-    assert set(artifacts) == {"intake", "mcu", "io", "power", "schematic", "pcb", "fab", "bringup"}
+    assert set(artifacts) == {
+        "intake",
+        "mcu",
+        "io",
+        "power",
+        "sourcing",
+        "schematic",
+        "pcb",
+        "fab",
+        "bringup",
+    }
+    assert any(a["kind"] == "csv" for a in artifacts["sourcing"])
+    assert any(a["kind"] == "json" and "netlist" in a["name"] for a in artifacts["schematic"])
     assert any(a["kind"] == "svg" and "P0 PREVIEW" in a["content"] for a in artifacts["pcb"])
-    assert any(a["kind"] == "csv" for a in artifacts["fab"])
 
 
 def test_completed_payload() -> None:
     payload = make_project_payload("prj_test", "test", "beginner", "ESP32-S3 I2C OLED")
     assert payload["status"] == "done"
-    assert len(payload["stages"]) == 8
+    assert len(payload["stages"]) == 9
     assert all(stage["status"] == "done" for stage in payload["stages"])
     assert sum(len(v) for v in payload["artifacts"].values()) > 0

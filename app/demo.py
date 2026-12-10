@@ -7,6 +7,17 @@ from datetime import datetime, timezone
 from html import escape
 from typing import Any
 
+from . import datasheets
+from .components import (
+    bom_csv,
+    netlist,
+    schematic_checks,
+    schematic_md,
+    schematic_svg,
+    select_components,
+    selection_md,
+)
+
 STAGES = [
     {
         "id": "intake",
@@ -33,10 +44,16 @@ STAGES = [
         "description": "规划输入保护、稳压、去耦和电流预算。",
     },
     {
+        "id": "sourcing",
+        "title": "选型",
+        "en": "Sourcing",
+        "description": "从器件目录选料，查 datasheet，生成带证据的 BOM。",
+    },
+    {
         "id": "schematic",
         "title": "原理图",
         "en": "Schematic",
-        "description": "最小系统 + 功能块 + 测试点/0Ω，输出 ERC 与可视化。",
+        "description": "生成逻辑 netlist、网络视图和设计检查。",
     },
     {
         "id": "pcb",
@@ -377,7 +394,12 @@ def _power_svg(spec: dict[str, Any]) -> str:
     return "".join(parts)
 
 
-def build_artifacts(spec: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+def build_artifacts(spec: dict[str, Any], fetch_datasheets: bool = False) -> dict[str, list[dict[str, Any]]]:
+    selection = select_components(spec)
+    if fetch_datasheets:
+        selection = datasheets.enrich(selection)
+    net = netlist(selection)
+    checks = schematic_checks(selection, net)
     mcu = spec["mcu"]
     board = spec["board"]
     io = spec["io"]
@@ -438,7 +460,7 @@ def build_artifacts(spec: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
         },
     }
 
-    bom = _bom_csv(spec)
+    bom = bom_csv(selection)
     return {
         "intake": [
             _art("requirements", "requirements.json", "json", req),
@@ -458,19 +480,38 @@ def build_artifacts(spec: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
             _art("power_svg", "power_tree.svg", "svg", _power_svg(spec)),
             _art("power_notes", "power_budget.md", "markdown", _power_md(spec)),
         ],
-        "schematic": [
-            _art("schematic_plan", "schematic_plan.md", "markdown", _schematic_md(spec)),
-            _art("schematic_svg", "schematic_preview.svg", "svg", _schematic_svg(spec)),
+        "sourcing": [
+            _art("sourcing_bom", "bom.csv", "csv", bom, "器件选型 BOM；NEEDS_REVIEW 料号需补资料后才能下单。"),
+            _art("sourcing_md", "selection.md", "markdown", selection_md(selection)),
             _art(
-                "erc",
-                "erc.json",
+                "selection_json",
+                "selection.json",
                 "json",
                 {
-                    "state": "demo-pass",
-                    "totalCount": 0,
-                    "note": "P0 模拟 ERC；真实 ERC 在 EDA 写入阶段执行。",
+                    "summary": selection["summary"],
+                    "components": [
+                        {
+                            "ref": r["ref"],
+                            "mpn": r["mpn"],
+                            "lcsc": r["lcsc"],
+                            "package": r["package"],
+                            "qty": r["qty"],
+                            "verified": r["verified"],
+                            "datasheet_status": r.get("datasheet_status"),
+                            "datasheet_url": r.get("datasheet_source") or r.get("datasheet_url"),
+                            "reason": r["reason"],
+                        }
+                        for r in selection["components"]
+                    ],
                 },
             ),
+            _art("datasheet_facts", "datasheet_facts.json", "json", datasheets.facts_json(selection)),
+        ],
+        "schematic": [
+            _art("schematic_netlist", "schematic.netlist.json", "json", net),
+            _art("schematic_svg", "schematic.svg", "svg", schematic_svg(selection, net)),
+            _art("schematic_checks", "schematic_checks.json", "json", checks),
+            _art("schematic_md", "schematic.md", "markdown", schematic_md(selection, net, checks)),
         ],
         "pcb": [
             _art("pcb_plan", "pcb_plan.md", "markdown", _pcb_md(spec)),
@@ -487,7 +528,6 @@ def build_artifacts(spec: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
             ),
         ],
         "fab": [
-            _art("bom", "bom.csv", "csv", bom),
             _art("fab_manifest", "fab_manifest.md", "markdown", _fab_md(spec)),
             _art(
                 "gerber_manifest",
@@ -700,7 +740,7 @@ def make_project_payload(project_id: str, name: str, mode: str, description: str
         "messages": [
             {
                 "role": "assistant",
-                "content": f"我已经把你的需求拆成 8 个阶段：需求、主控、IO、电源、原理图、PCB、制造包、上电测试。当前是 **P0 演示模式**：结构、门禁和可视化是真实的，EDA 写入/ERC/DRC 会在 P1 接入。",
+                "content": f"我已经把你的需求拆成 9 个阶段：需求、主控、IO、电源、选型、原理图、PCB、制造包、上电测试。当前先跑到原理图：选型会查 datasheet，原理图会生成逻辑 netlist 和检查结果；EDA 写入/DRC 在后续阶段接入。",
                 "at": now_iso(),
             }
         ],

@@ -7,6 +7,8 @@ from typing import Any
 
 import httpx
 
+from . import settings_store
+
 
 @dataclass
 class ProviderConfig:
@@ -25,7 +27,18 @@ class ProviderConfig:
 
 
 _LOCK = threading.RLock()
-_CONFIG = ProviderConfig()
+_LOADED = settings_store.load_settings()
+_CONFIG = ProviderConfig(
+    provider=str(_LOADED.get("provider") or "demo"),
+    base_url=str(_LOADED.get("base_url") or "https://api.deepseek.com"),
+    model=str(_LOADED.get("model") or "deepseek-chat"),
+    api_key=str(_LOADED.get("api_key") or ""),
+)
+_STORAGE: dict[str, Any] = {
+    "storage": _LOADED.get("storage") or settings_store.storage_info()["storage"],
+    "persisted": bool(_LOADED.get("persisted")),
+    "credential_error": _LOADED.get("credential_error") or "",
+}
 
 
 def get_config() -> ProviderConfig:
@@ -34,11 +47,14 @@ def get_config() -> ProviderConfig:
 
 
 def public_config() -> dict[str, Any]:
-    return get_config().public()
+    with _LOCK:
+        data = get_config().public()
+        data.update(_STORAGE)
+        return data
 
 
 def update_config(data: dict[str, Any]) -> dict[str, Any]:
-    global _CONFIG
+    global _CONFIG, _STORAGE
     with _LOCK:
         provider = str(data.get("provider") or _CONFIG.provider).strip()
         if provider not in {"demo", "deepseek", "openai-compatible"}:
@@ -56,13 +72,26 @@ def update_config(data: dict[str, Any]) -> dict[str, Any]:
             model=model,
             api_key=api_key,
         )
-        return _CONFIG.public()
+        saved = settings_store.save_settings(
+            {
+                "provider": provider,
+                "base_url": base_url,
+                "model": model,
+                "api_key": api_key,
+            }
+        )
+        _STORAGE = {
+            "storage": saved.get("storage") or settings_store.storage_info()["storage"],
+            "persisted": bool(saved.get("saved")),
+            "credential_error": saved.get("error") or "",
+        }
+        return public_config()
 
 
 def demo_reply(text: str, project: dict[str, Any]) -> str:
     t = (text or "").strip().lower()
     if any(k in t for k in ("开始", "生成", "run", "跑一下", "出方案")):
-        return "开始生成。你会看到 8 个阶段依次点亮；原理图和 PCB 目前是 P0 预览，真实 EDA 写入会在 P1 接入。"
+        return "开始生成。你会看到 9 个阶段依次点亮；流程会在原理图阶段停下，选型会先查 datasheet。"
     if any(k in t for k in ("stm32", "换主控", "换一个mcu")):
         return "P0 先固定一个示例主控来打通链路；MCU Adapter 会在 P1 支持按需解析和切换。你可以在设计文档第 5 节看到扩展方式。"
     if any(k in t for k in ("i2c", "oled", "屏幕")):
@@ -81,7 +110,11 @@ def demo_reply(text: str, project: dict[str, Any]) -> str:
     )
 
 
-async def chat(messages: list[dict[str, str]], project: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
+async def chat(
+    messages: list[dict[str, str]],
+    project: dict[str, Any],
+    system_prompt: str | None = None,
+) -> tuple[str, str, dict[str, Any]]:
     """Return (content, provider_label, usage_meta).
 
     usage_meta is always local to this call. Demo mode deliberately reports
@@ -92,19 +125,18 @@ async def chat(messages: list[dict[str, str]], project: dict[str, Any]) -> tuple
     if cfg.provider == "demo" or not cfg.api_key:
         return demo_reply(last, project), "demo", {"tokens": None, "tok_per_s": None, "cache_hit": None, "model": "demo"}
 
+    system = system_prompt or (
+        "你是 BoardBlocks 的开发板设计 Intake Agent。"
+        "用中文回答，简洁、具体，优先问一个最关键的问题。"
+        "不要声称已经生成真实原理图/PCB；当前是 P1 设计流程。"
+    )
+
     base = cfg.base_url.rstrip("/")
     url = base + "/chat/completions"
     payload = {
         "model": cfg.model,
         "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "你是 BoardBlocks 的开发板设计 Intake Agent。"
-                    "用中文回答，简洁、具体，优先问一个最关键的问题。"
-                    "不要声称已经生成真实原理图/PCB；当前是 P0 设计流程演示。"
-                ),
-            },
+            {"role": "system", "content": system},
             *messages[-12:],
         ],
         "temperature": 0.3,

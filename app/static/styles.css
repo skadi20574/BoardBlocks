@@ -542,13 +542,10 @@ body::before {
 .artifact-tab:hover { color: var(--text); }
 .artifact-tab.active { color: var(--teal); border-bottom-color: var(--teal); }
 .artifact-view { flex: 1; min-height: 0; overflow: auto; padding: 14px; }
-.artifact-view svg {
-  width: 100%;
-  height: auto;
-  border: 1px solid var(--line);
-  border-radius: 2px;
-  background: #060a0c;
-}
+.svg-scroll { overflow: auto; border: 1px solid var(--line); border-radius: 2px; background: #060a0c; }
+.svg-scroll svg { display: block; width: 100%; height: auto; border: 0; border-radius: 0; background: transparent; }
+.svg-scroll.wide svg { width: 100%; min-width: 980px; }
+.artifact-view svg { width: 100%; height: auto; border: 1px solid var(--line); border-radius: 2px; background: #060a0c; }
 .artifact-view pre {
   margin: 0;
   padding: 12px;

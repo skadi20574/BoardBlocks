@@ -201,7 +201,7 @@
       <label>API Key
         <input id="apiKey" type="password" placeholder="只保存在当前进程内存，不写入项目">
       </label>
-      <p class="hint">Key 不会落盘、不会写进 Git；切换 Provider 后可随时清空。P0 默认 Demo 模式。</p>
+      <p class="hint" id="storageHint">Key 使用 Windows DPAPI 加密保存在本机用户目录，不写入项目或 Git；重启/升级后仍保留。</p>
       <div class="modal-actions">
         <button class="btn ghost" id="clearKeyBtn">清空 Key</button>
         <button class="btn primary" id="saveSettingsBtn">保存</button>
