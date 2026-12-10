@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import agent, eda, eda_library, prompts, providers, runtime
+from . import agent, eda, eda_library, eda_schematic, prompts, providers, runtime
 from .demo import STAGES, build_artifacts, now_iso
 from .store import (
     get_project,
@@ -350,6 +350,84 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
         # 2) Datasheet fetching is blocking I/O; keep the event loop responsive
         # so the UI can still render stage progress while PDFs download.
         artifacts = await asyncio.to_thread(build_artifacts, live["spec"], True)
+
+        # Real lceda-pro schematic draft. This is deliberately separate from
+        # the Python netlist view: it places library symbols, adds power/ground
+        # flags, exports the EDA SVG and runs the real EDA ERC.
+        if live["spec"].get("design") and until_stage in {None, "schematic", "pcb", "fab", "bringup"}:
+            eda_result = await asyncio.to_thread(eda_schematic.build, project_id, live["spec"])
+            if eda_result.get("ok"):
+                artifacts.setdefault("schematic", []).insert(
+                    0,
+                    _artifact(
+                        "eda_schematic_svg",
+                        "eda_schematic.svg",
+                        "svg",
+                        eda_result["svg"],
+                        "嘉立创 EDA 真实导出的原理图草稿；不是 Python 绘制的替代图。",
+                    ),
+                )
+                artifacts["schematic"].insert(
+                    1,
+                    _artifact(
+                        "eda_erc",
+                        "eda_erc.json",
+                        "json",
+                        eda_result.get("erc") or [],
+                        "嘉立创 EDA sch_Drc.check 真实返回值。",
+                    ),
+                )
+                artifacts["schematic"].append(
+                    _artifact(
+                        "eda_manifest",
+                        "eda_manifest.json",
+                        "json",
+                        {
+                            "project_path": eda_result.get("project_path"),
+                            "components": eda_result.get("components"),
+                            "wires": eda_result.get("wires", 0),
+                            "note": eda_result.get("note"),
+                        },
+                        "真实 EDA 工程与器件放置清单。",
+                    )
+                )
+                comps = eda_result.get("components") or []
+                live.setdefault("messages", []).append(
+                    {
+                        "role": "assistant",
+                        "content": (
+                            "嘉立创 EDA 已生成真实原理图草稿："
+                            + "；".join(
+                                f"{c.get('ref')} {c.get('match')} ({c.get('supplierId')})"
+                                for c in comps
+                                if c.get("match")
+                            )
+                            + f"。连线 {eda_result.get('wires', 0)} 条；EDA ERC 返回 {len(eda_result.get('erc') or [])} 条；见 eda_schematic.svg / eda_erc.json。"
+                        ),
+                        "at": now_iso(),
+                        "provider": "lceda-pro",
+                    }
+                )
+                save_project(live)
+            else:
+                artifacts.setdefault("schematic", []).append(
+                    _artifact(
+                        "eda_error",
+                        "eda_error.json",
+                        "json",
+                        eda_result,
+                        "真实 EDA 原理图生成失败；保留错误现场。",
+                    )
+                )
+                live.setdefault("messages", []).append(
+                    {
+                        "role": "assistant",
+                        "content": f"嘉立创 EDA 原理图生成失败：{eda_result.get('error')}。没有用 Python SVG 冒充成功。",
+                        "at": now_iso(),
+                        "provider": "lceda-pro",
+                    }
+                )
+                save_project(live)
 
         # Real JLC library availability check for the critical parts. This is
         # a tool call, not a model guess: missing / alternative results are

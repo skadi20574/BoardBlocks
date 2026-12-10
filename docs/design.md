@@ -541,6 +541,25 @@ LcedaAdapter:
 
 ---
 
+### 8.5 P1 真实 EDA 原理图草稿
+
+当前已跑通的垂直切片：
+
+1. 复制 fixture `.eprj3` 到 `data/eda_designs/<project_id>`；
+2. `lceda-pro open --headless`；
+3. `dmt_Schematic.createSchematic()` 创建原理图页；
+4. 按模型 BOM 查嘉立创库，优先选 DIP-40 8051 / DS1302 / 1602 模块；
+5. `sch_PrimitiveComponent.create()` 放置库器件；
+6. 在电源/地引脚上创建 Power/Ground 标记；
+7. `sch_PrimitiveWire.create()` 连 RTC 三线和 LCD 的关键线；
+8. `sch_Document.save()`；
+9. `sch_ManufactureData.getSvgFile()` 导出真实 EDA SVG；
+10. `sch_Drc.check()` 返回真实 ERC。
+
+产物：`eda_schematic.svg`、`eda_erc.json`、`eda_manifest.json`。
+
+**边界**：当前是 3 个核心器件的草稿，不是完整全板原理图；替代料需要用户确认，完整连线、手工编辑和 Gerber 仍未完成。
+
 ## 9. 模型 Provider
 
 ### 9.1 接口
