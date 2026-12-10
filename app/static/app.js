@@ -245,7 +245,10 @@ function renderChat() {
   log.innerHTML = (p.messages || []).map((m) => {
     const role = m.role === "user" ? "user" : "assistant";
     const who = role === "user" ? "YOU" : "BOARDBLOCKS";
-    const meta = m.provider ? `<div class="meta">${esc(m.provider)}</div>` : "";
+    const localControl = m.provider === "demo" && /^开始生成/.test(m.content || "");
+    const meta = localControl
+      ? `<div class="meta">local control · no model call</div>`
+      : (m.provider ? `<div class="meta">${esc(m.provider)}</div>` : "");
     return `<div class="msg ${role}"><div class="who">${who}</div><div class="bubble">${inlineMarkdown(esc(m.content))}</div>${meta}</div>`;
   }).join("");
   log.scrollTop = log.scrollHeight;
@@ -553,8 +556,11 @@ async function saveSettings(clear = false) {
   try {
     state.settings = await api("/api/settings", { method: "POST", body: JSON.stringify(body) });
     state.health = await api("/api/health");
+    if (state.project) {
+      state.project = await api(`/api/projects/${encodeURIComponent(state.project.id)}`);
+    }
     $("#settingsModal").hidden = true;
-    renderTop();
+    renderAll();
     toast(clear ? "Key 已清空" : "模型设置已更新");
   } catch (err) {
     toast(`保存失败：${err.message}`);

@@ -186,10 +186,10 @@ async def message(project_id: str, data: MessageIn) -> dict[str, Any]:
             task = asyncio.create_task(_run_project(project_id))
             _TASKS.add(task)
             task.add_done_callback(_TASKS.discard)
-            reply = "开始生成。你会看到 8 个阶段依次点亮；原理图和 PCB 目前是 P0 预览，真实 EDA 写入在 P1 接入。"
+            reply = "开始生成。这是本地控制指令，不消耗模型 token；设计问答仍会走 DeepSeek。你会看到 8 个阶段依次点亮，原理图和 PCB 目前是 P0 预览，真实 EDA 写入在 P1 接入。"
         else:
             reply = "已经在生成了，右侧阶段轨会实时更新。"
-        label = "demo"
+        label = "local"
     else:
         history = [{"role": m["role"], "content": m["content"]} for m in project["messages"][-12:]]
         reply, label, meta = await providers.chat(history, project)
