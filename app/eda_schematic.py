@@ -365,8 +365,36 @@ def _build_manifest(
         by_type[typ] = by_type.get(typ, 0) + 1
     validation = value.get("validation") or {}
     connectivity = value.get("connectivity") or {}
+    net_check = value.get("netCheck") or {}
+    erc_summary = value.get("ercSummary") or {}
+    frames = value.get("frameRects") or []
+    blocks = [b for page in pages for b in (page.get("blocks") or [])]
+    stats = {
+        "total_components": value.get("totalComponents"),
+        "placed_count": value.get("totalPlaced"),
+        "instances_placed": value.get("instancesPlaced"),
+        "missing_count": len(value.get("missing") or []),
+        "bom_qty_total": value.get("bomQtyTotal"),
+        "pages": len(pages),
+        "blocks": len(blocks),
+        "ports": value.get("ports"),
+        "labels": value.get("labels", value.get("ports")),
+        "power_flags": value.get("powerFlags"),
+        "wires": value.get("wires"),
+        "direct_nets": connectivity.get("directNetCount", 0),
+        "direct_branches": connectivity.get("localBranches"),
+        "label_only_nets": len(connectivity.get("labelLegs") or []),
+        "single_pin_nets": len(connectivity.get("singlePinNets") or []),
+        "label_conflicts": len(connectivity.get("labelConflicts") or []),
+        "no_connect_flags": len(value.get("noConnect") or []),
+        "grid_off_objects": (validation.get("gridAudit") or {}).get("count", 0),
+        "planned_crossings": validation.get("plannedCrossings", 0),
+        "duplicate_segments": len(validation.get("duplicateSegments") or []),
+        "unresolved_pins": len(value.get("unresolved") or []),
+        "net_conflicts": len(value.get("netConflicts") or []),
+    }
     return {
-        "schema": "boardblocks/eda-schematic/v2",
+        "schema": "boardblocks/eda-schematic/v3",
         "generator": value.get("generator", "boardblocks/eda_schematic.js"),
         "title": meta.get("title"),
         "board_name": meta.get("board_name"),
@@ -384,24 +412,8 @@ def _build_manifest(
         "project_path": str(project),
         "schematic_uuid": value.get("schematicUuid"),
         "board_uuid": value.get("projectUuid"),
-        "stats": {
-            "total_components": value.get("totalComponents"),
-            "placed_count": value.get("totalPlaced"),
-            "missing_count": len(value.get("missing") or []),
-            "bom_qty_total": value.get("bomQtyTotal"),
-            "pages": len(pages),
-            "blocks": sum(len(p.get("blocks") or []) for p in pages),
-            "ports": value.get("ports"),
-            "labels": value.get("labels", value.get("ports")),
-            "power_flags": value.get("powerFlags"),
-            "wires": value.get("wires"),
-            "direct_nets": connectivity.get("directNets"),
-            "local_branches": connectivity.get("localBranches"),
-            "label_conflicts": len(connectivity.get("labelConflicts") or []),
-            "wires_readback": validation.get("wiresReadback"),
-            "segments_readback": validation.get("segmentsReadback"),
-            "duplicate_segments": len(validation.get("duplicateSegments") or []),
-        },
+        "stats": stats,
+        "units": value.get("units") or [],
         "pages": [
             {
                 "name": p.get("name"),
@@ -414,30 +426,57 @@ def _build_manifest(
                 "blocks": p.get("blocks"),
                 "title_block": p.get("title_block"),
                 "refs": [c.get("ref") for c in (p.get("components") or [])],
+                "frames": [
+                    f for f in frames if f.get("page") == p.get("name")
+                ],
                 "erc_count": len(p.get("erc") or []),
             }
             for p in pages
         ],
+        "frames": frames,
         "components": value.get("placement") or [],
         "missing": value.get("missing") or [],
         "pending_mcu": value.get("pendingMcu") or None,
         "unresolved_pins": value.get("unresolved") or [],
         "net_conflicts": value.get("netConflicts") or [],
+        "no_connect": value.get("noConnect") or [],
         "failed_routes": value.get("failedRoutes") or [],
         "validation": {
+            "frames": validation.get("frames") or [],
             "block_overlaps": validation.get("blockOverlaps"),
             "component_overlaps": validation.get("componentOverlaps"),
             "clipped_components": validation.get("clippedComponents"),
             "duplicate_segments": validation.get("duplicateSegments"),
+            "planned_crossings": validation.get("plannedCrossings"),
+            "grid_audit": validation.get("gridAudit"),
             "label_conflicts": connectivity.get("labelConflicts") or [],
             "pin_mismatch": validation.get("pinMismatch") or [],
+            "net_check": net_check,
         },
-        "erc": {"total": len(erc), "by_type": by_type, "by_rule": by_rule},
+        "connectivity": {
+            "direct_nets": connectivity.get("directNets") or [],
+            "direct_net_count": connectivity.get("directNetCount", 0),
+            "local_branches": connectivity.get("localBranches"),
+            "single_pin_nets": connectivity.get("singlePinNets") or [],
+            "labels_by_block": connectivity.get("labelsByBlock") or [],
+            "label_conflicts": connectivity.get("labelConflicts") or [],
+            "failed_routes": connectivity.get("failedRoutes") or [],
+        },
+        "erc": {
+            "total": len(erc),
+            "by_type": by_type,
+            "by_rule": by_rule,
+            "summary": erc_summary,
+            "notes": erc_summary.get("notes") or {},
+            "pass": bool(erc_summary.get("pass")),
+            "severe": erc_summary.get("severe") or [],
+        },
         "note": (
-            "Placement, block assignment and connectivity are derived only from "
+            "Placement, block assignment, frames and connectivity are derived only from "
             "spec.design.components / spec.design.nets plus the JLCEDA Pro system library. "
             "No fixed ref / MPN / coordinate table is used; unmatched parts are reported as missing, "
-            "and an MCU is never auto-substituted."
+            "a BOM line referenced beyond its symbol pin count is expanded into units, and an MCU is "
+            "never auto-substituted."
         ),
     }
 
@@ -515,6 +554,7 @@ def build(project_id: str, spec: dict[str, Any], choice: dict[str, Any] | str | 
         "testpoints": spec.get("testpoints") or [],
         "board": board,
         "dry": bool(os.environ.get("BB_EDA_DRY")),
+        "layout_only": bool(os.environ.get("BB_EDA_LAYOUT")),
     }
 
     # The fixture carries the old demo name/schematic in its project metadata.
@@ -556,6 +596,8 @@ def build(project_id: str, spec: dict[str, Any], choice: dict[str, Any] | str | 
             "eda": pro,
         }
     value = data.get("value") or {}
+    if value.get("layoutOnly"):
+        return {"ok": True, "layoutOnly": True, "eda": pro, **value}
     if value.get("dry"):
         return {"ok": True, "dry": True, "eda": pro, **value}
 
@@ -640,6 +682,17 @@ def build(project_id: str, spec: dict[str, Any], choice: dict[str, Any] | str | 
         "erc2": cleaned[1].get("erc") if len(cleaned) > 1 else None,
         "erc3": cleaned[2].get("erc") if len(cleaned) > 2 else None,
         "validation": value.get("validation") or {},
+        "net_check": value.get("netCheck") or {},
+        "erc_summary": value.get("ercSummary") or {},
+        "no_connect": value.get("noConnect") or [],
+        "units": value.get("units") or [],
+        "frames": value.get("frameRects") or [],
+        "instances_placed": value.get("instancesPlaced", len(placed)),
+        "bom_refs_placed": value.get("bomRefsPlaced") or [],
+        "bom_refs_missing": value.get("bomRefsMissing") or [],
+        "direct_net_count": (value.get("connectivity") or {}).get("directNetCount", 0),
+        "single_pin_nets": (value.get("connectivity") or {}).get("singlePinNets") or [],
+        "placed_count": value.get("totalPlaced", len(placed)),
         "manifest": manifest,
         "environment": value.get("environment"),
         "eda": pro,

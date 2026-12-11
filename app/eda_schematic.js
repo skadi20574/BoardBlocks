@@ -609,16 +609,19 @@ function rotateOffset(x, y, rotation) {
   if (rot === 270) return [y, -x];
   return [x, y];
 }
-function gridShift(values, grid) {
+function gridShift(values, grid, exact) {
   const counts = new Map();
+  const sample = new Map();
   for (const v of values) {
-    const r = ((Math.round(v * 100) / 100) % grid + grid) % grid;
+    const r = ((v % grid) + grid) % grid;
     const key = Math.round(r * 10) / 10;
     counts.set(key, (counts.get(key) || 0) + 1);
+    if (!sample.has(key)) sample.set(key, r);
   }
   let best = 0, bestCount = -1;
   for (const [r, n] of counts) { if (n > bestCount || (n === bestCount && r < best)) { best = r; bestCount = n; } }
-  return (grid - best) % grid;
+  const use = exact && sample.has(best) ? sample.get(best) : best;
+  return (grid - use) % grid;
 }
 const geomCache = new Map();
 async function symbolGeometry(row) {
@@ -634,83 +637,28 @@ async function symbolGeometry(row) {
 }
 
 // ---------------------------------------------------------------------------
-// 7. Prepare placement list
+// 7. Project bootstrap
 // ---------------------------------------------------------------------------
 await eda.dmt_Project.waitForReady(projectPath, 120000);
 let projectInfo = null;
 for (let i = 0; i < 40; i++) {
   projectInfo = await eda.dmt_Project.getCurrentProjectInfo();
   if (projectInfo && projectInfo.data && projectInfo.data.length) break;
-  await new Promise((r) => eda.sys_Timer.setTimeoutTimer('bb' + i + '-' + Date.now(), 500, r));
+  await new Promise((r) => eda.sys_Timer.setTimeoutTimer('bp' + i + '-' + Date.now(), 500, r));
 }
 if (!projectInfo || !projectInfo.data || !projectInfo.data.length) throw new Error('no boards');
 const boardUuid = projectInfo.data[0].uuid;
-try { await eda.dmt_Project.modifyProjectFriendlyName(boardUuid, safeAscii(meta.board_name || meta.title, 'BoardBlocks / EDA generated')); } catch (e) {}
-
+try { await eda.dmt_Project.modifyProjectFriendlyName(boardUuid, String(meta.title || 'BoardBlocks')); } catch (e) { note('project rename failed: ' + e); }
+try { await eda.dmt_Board.modifyBoardName(boardUuid, String(meta.board_name || 'MAIN BOARD')); } catch (e) { note('board rename failed: ' + e); }
 const sysUuid = await eda.lib_LibrariesList.getSystemLibraryUuid();
 
-const missing = [];
-const placedSpecs = [];
-let pendingMcu = null;
-for (const c of BOM) {
-  const found = await findMatch(c, sysUuid);
-  const rec = {
-    ref: String(c.ref || ''), mpn: String(c.mpn || c.value || ''), lcsc: String(c.lcsc || '').toUpperCase(),
-    category: String(c.category || ''), package: String(c.package || ''), qty: Number(c.qty || 1), kind: found.kind,
-    matchKind: found.matchKind || '', score: found.score || 0,
-    match: found.match || null,
-  };
-  if (!found.match) {
-    const miss = {
-      ref: rec.ref, mpn: rec.mpn, category: rec.category, package: rec.package,
-      kind: rec.kind, pin_count: Number(c.pin_count || 0) || pinCountFromText(c.package || ''),
-      reason: found.reason, candidates: found.candidates || [],
-      pending: !!found.pending,
-    };
-    missing.push(miss);
-    if (rec.kind === 'mcu' || found.pending) {
-      pendingMcu = {
-        ref: rec.ref, mpn: rec.mpn, lcsc: rec.lcsc, package: rec.package,
-        pin_count: miss.pin_count, reason: found.reason,
-        source: 'lceda-pro system library / half-offline',
-        candidates: found.candidates || [],
-      };
-    }
-    note('MISSING ' + rec.ref + ' ' + rec.mpn + ' :: ' + found.reason);
-    continue;
-  }
-  const row = found.match;
-  rec.candidates = found.candidates || [];
-  rec.raw = found.raw || [];
-  rec.supplierId = supplierIdOf(row);
-  rec.libSymbol = String(row.symbolName || row.name || '');
-  rec.libName = String(row.name || '');
-  rec.footprint = String(row.footprintName || '');
-  rec.designator = rec.ref;
-  const geom = await symbolGeometry(row);
-  rec.geom = geom;
-  if (geom) {
-    const full = geom.fullBBox || geom.bodyBBox;
-    rec.rot = 0;
-    const bb = transformBBox(full, 0);
-    rec.bb = bb;
-    rec.w = Math.max(20, bb.maxX - bb.minX);
-    rec.h = Math.max(20, bb.maxY - bb.minY);
-  } else {
-    rec.rot = 0;
-    rec.bb = { minX: -40, minY: -30, maxX: 40, maxY: 30 };
-    rec.w = 80; rec.h = 60;
-  }
-  placedSpecs.push(rec);
-  note('matched ' + rec.ref + ' -> ' + rec.libName + ' (' + rec.supplierId + ') ' + rec.matchKind + ' score=' + rec.score);
-}
-
 // ---------------------------------------------------------------------------
-// 8. Net graph (data only, no coordinates)
+// 8. Net graph (parsed before placement: unit expansion needs the pin usage)
 // ---------------------------------------------------------------------------
 const netPins = new Map();
 const pinNet = new Map();
 const netConflicts = [];
+const refPinTokens = new Map();
 for (const net of NETS) {
   const name = String(net.name || '').trim();
   if (!name) continue;
@@ -723,143 +671,82 @@ for (const net of NETS) {
     const pin = raw.slice(ix + 1).trim();
     if (!ref || !pin) continue;
     const pk = ref + '|' + pin;
-    if (pinNet.has(pk)) { if (pinNet.get(pk) !== name) netConflicts.push({ ref, pin, nets: [pinNet.get(pk), name] }); continue; }
+    if (pinNet.has(pk)) {
+      if (pinNet.get(pk) !== name) netConflicts.push({ ref, pin, nets: [pinNet.get(pk), name] });
+      continue;
+    }
     pinNet.set(pk, name);
     list.push({ ref, pin });
+    if (!refPinTokens.has(ref)) refPinTokens.set(ref, []);
+    refPinTokens.get(ref).push(pin);
   }
   netPins.set(name, list);
 }
-const byRef = new Map(placedSpecs.map((p) => [p.ref, p]));
-const refNets = new Map();
-for (const [name, pins] of netPins) {
-  for (const p of pins) {
-    if (!refNets.has(p.ref)) refNets.set(p.ref, new Map());
-    refNets.get(p.ref).set(name, p.pin);
-  }
-}
-function sharedNets(a, b) {
-  const out = [];
-  const na = refNets.get(a.ref), nb = refNets.get(b.ref);
-  if (!na || !nb) return out;
-  for (const [name, pin] of na) {
-    if (!nb.has(name)) continue;
-    if (isPowerNet(name) || isGroundNet(name)) continue;
-    out.push({ net: name, aPin: pin, bPin: nb.get(name) });
-  }
-  return out;
-}
+const byRef = new Map();
 
 // ---------------------------------------------------------------------------
-// 9. Block assignment: category baseline + net affinity (no ref tables)
+// 9. Library matching.  An MCU is never substituted; a miss becomes pendingMcu.
 // ---------------------------------------------------------------------------
-const baseBlocks = new Map(placedSpecs.map((p) => [p.ref, baseBlock(p.kind)]));
-for (const p of placedSpecs) {
-  p.block = baseBlocks.get(p.ref);
-  if (p.kind === 'connector') {
-    const refNetNames = [];
-    for (const [n, pins] of netPins) if (pins.some((x) => x.ref === p.ref)) refNetNames.push(n);
-    if (refNetNames.some((n) => isPowerNet(n) || isGroundNet(n)) && /usb|power|dc|jack|type-?c/i.test(low(p.mpn) + ' ' + low(p.category))) p.block = 'POWER';
-  }
-}
-// Power and ground nets are global and must not attract parts.
-const affinityOrder = placedSpecs.slice().sort((a, b) => {
-  const rank = (x) => (x.kind === 'crystal' ? 0 : (x.kind === 'battery' || x.kind === 'diode') ? 1 : 2);
-  return rank(a) - rank(b) || placedSpecs.indexOf(a) - placedSpecs.indexOf(b);
-});
-for (const p of affinityOrder) {
-  if (!['capacitor', 'resistor', 'resistor_network', 'potentiometer', 'crystal', 'diode', 'battery'].includes(p.kind)) continue;
-  const votes = new Map();
-  const addVote = (b, w) => { if (!b || b === 'PASSIVE' || b === 'TEST' || b === 'MISC') return; votes.set(b, (votes.get(b) || 0) + w); };
-  for (const [name, pins] of netPins) {
-    if (isPowerNet(name) || isGroundNet(name)) continue;
-    if (!pins.some((x) => x.ref === p.ref)) continue;
-    const dom = netDomain(name);
-    if (dom && dom !== 'POWER' && dom !== 'GND') addVote(dom, 3);
-    for (const pin of pins) {
-      if (pin.ref === p.ref) continue;
-      const other = byRef.get(pin.ref);
-      const b = (other && other.block) || baseBlocks.get(pin.ref);
-      if (b && b !== 'PASSIVE' && b !== 'TEST' && b !== 'MISC') addVote(b, 1);
-    }
-  }
-  if (votes.size) {
-    p.block = [...votes.entries()].sort((a, b) => b[1] - a[1] || BLOCK_ORDER.indexOf(a[0]) - BLOCK_ORDER.indexOf(b[0]))[0][0];
-  } else if (p.kind === 'capacitor') {
-    const val = parseValue('capacitor', p.mpn);
-    p.block = val && val.v <= 1e5 ? 'MCU' : 'POWER';
-  } else if (p.kind === 'crystal') {
-    p.block = 'MCU';
-  } else if (p.kind === 'diode') {
-    p.block = 'OUTPUT';
-  } else if (p.kind === 'battery') {
-    p.block = 'INTERFACE';
-  } else {
-    p.block = 'PASSIVE';
-  }
-}
-const blocks = new Map();
-for (const key of BLOCK_ORDER) blocks.set(key, { key, title: BLOCK_TITLES[key] || key, components: [] });
-for (const p of placedSpecs) {
-  if (!blocks.has(p.block)) p.block = 'MISC';
-  blocks.get(p.block).components.push(p);
-}
-const activeBlocks = [...blocks.values()].filter((b) => b.components.length);
-
-if (DRY) {
-  return {
-    ok: true,
-    dry: true,
-    matched: placedSpecs.map((p) => ({
-      ref: p.ref, mpn: p.mpn, kind: p.kind, block: p.block, matchKind: p.matchKind,
-      libName: p.libName, supplierId: p.supplierId, footprint: p.footprint, symbol: p.libSymbol,
-      w: r1(p.w), h: r1(p.h), rot: p.rot, bb: p.bb, candidates: p.candidates || [], raw: p.raw || [],
-    })),
-    missing, pendingMcu,
-    blocks: activeBlocks.map((b) => ({ key: b.key, title: b.title, refs: b.components.map((c) => c.ref) })),
-    log,
+const missing = [];
+const matched = [];
+let pendingMcu = null;
+for (const c of BOM) {
+  const found = await findMatch(c, sysUuid);
+  const rec = {
+    ref: String(c.ref || '').trim(),
+    mpn: String(c.mpn || c.value || ''),
+    lcsc: String(c.lcsc || '').toUpperCase(),
+    category: String(c.category || ''),
+    package: String(c.package || ''),
+    qty: Number(c.qty || 1),
+    kind: found.kind,
+    matchKind: found.matchKind || '',
+    score: found.score || 0,
+    match: found.match || null,
+    candidates: found.candidates || [],
+    raw: found.raw || [],
   };
+  if (!rec.ref) continue;
+  if (!found.match) {
+    const pinHint = Number(c.pin_count || 0) || pinCountFromText(c.package || '');
+    missing.push({
+      ref: rec.ref, mpn: rec.mpn, category: rec.category, package: rec.package, kind: rec.kind,
+      pin_count: pinHint, reason: found.reason, candidates: found.candidates || [], pending: !!found.pending,
+    });
+    if (rec.kind === 'mcu' || found.pending) {
+      pendingMcu = {
+        ref: rec.ref, mpn: rec.mpn, lcsc: rec.lcsc, package: rec.package, pin_count: pinHint,
+        reason: found.reason, source: 'lceda-pro system library / half-offline', candidates: found.candidates || [],
+      };
+    }
+    note('MISSING ' + rec.ref + ' ' + rec.mpn + ' :: ' + found.reason);
+    continue;
+  }
+  const row = found.match;
+  rec.supplierId = supplierIdOf(row);
+  rec.libSymbol = String(row.symbolName || row.name || '');
+  rec.libName = String(row.name || '');
+  rec.footprint = String(row.footprintName || '');
+  rec.geom = await symbolGeometry(row);
+  const full = rec.geom ? (rec.geom.fullBBox || rec.geom.bodyBBox) : null;
+  if (full) {
+    const bb = transformBBox(full, 0);
+    rec.bb = bb;
+    rec.w = Math.max(20, bb.maxX - bb.minX);
+    rec.h = Math.max(20, bb.maxY - bb.minY);
+  } else {
+    rec.bb = { minX: -40, minY: -30, maxX: 40, maxY: 30 };
+    rec.w = 80; rec.h = 60;
+  }
+  rec.rot = 0;
+  matched.push(rec);
+  note('matched ' + rec.ref + ' -> ' + rec.libName + ' (' + rec.supplierId + ') ' + rec.matchKind + ' score=' + rec.score);
 }
 
-// ---------------------------------------------------------------------------
-// 10. Connectivity-aware ordering inside each block
-// ---------------------------------------------------------------------------
-function orderBlockComponents(b) {
-  const members = b.components.slice();
-  const degree = new Map(members.map((c) => [c.ref, 0]));
-  for (let i = 0; i < members.length; i++) {
-    for (let j = i + 1; j < members.length; j++) {
-      const n = sharedNets(members[i], members[j]).length;
-      if (n) { degree.set(members[i].ref, degree.get(members[i].ref) + n); degree.set(members[j].ref, degree.get(members[j].ref) + n); }
-    }
-  }
-  const area = (c) => c.w * c.h;
-  const remaining = members.slice();
-  const ordered = [];
-  // Seed: the most connected symbol (usually the MCU/RTC/module).
-  remaining.sort((a, b) => degree.get(b.ref) - degree.get(a.ref) || area(b) - area(a) || String(a.ref).localeCompare(String(b.ref)));
-  ordered.push(remaining.shift());
-  while (remaining.length) {
-    let best = null, bestScore = -1, bestIdx = -1;
-    for (let i = 0; i < remaining.length; i++) {
-      const c = remaining[i];
-      let shared = 0;
-      for (const o of ordered) shared += sharedNets(o, c).length;
-      const score = shared * 1000 + degree.get(c.ref) + (area(c) > 4000 ? 1 : 0);
-      if (score > bestScore) { bestScore = score; best = c; bestIdx = i; }
-    }
-    ordered.push(best);
-    remaining.splice(bestIdx, 1);
-  }
-  b.components = ordered;
-  return ordered;
-}
-
-// ---------------------------------------------------------------------------
-// 11. Relative placement inside a block (data driven)
-// ---------------------------------------------------------------------------
+// Symbol pin lookup / side detection (block-local geometry helpers).
 function geomPinForToken(c, token) {
   if (!c.geom || !Array.isArray(c.geom.pins)) return null;
-  const t = String(token || '').trim();
+  const t = String(token == null ? '' : token).trim();
   const tn = norm(t);
   return c.geom.pins.find((p) => String(p.pinNumber || '') === t)
     || c.geom.pins.find((p) => norm(p.pinName) === tn)
@@ -868,595 +755,848 @@ function geomPinForToken(c, token) {
     || null;
 }
 function pinOffset(c, gp) {
-  const [ox, oy] = rotateOffset(Number(gp.x) || 0, Number(gp.y) || 0, c.rot || 0);
-  return { x: ox, y: oy };
+  const o = rotateOffset(Number(gp.x) || 0, Number(gp.y) || 0, c.rot || 0);
+  return { x: o[0], y: o[1] };
 }
 function pinSideOf(c, gp) {
   const o = pinOffset(c, gp);
-  if (o.x <= c.bb.minX + 3) return 'left';
-  if (o.x >= c.bb.maxX - 3) return 'right';
-  if (o.y >= c.bb.maxY - 3) return 'top';
-  if (o.y <= c.bb.minY + 3) return 'bottom';
-  return 'right';
-}
-function anchorOf(c, relLeft, relTop) {
-  return {
-    x: relLeft - c.bb.minX,
-    y: PAGE_H - relTop - c.bb.maxY,
-  };
-}
-function pinPagePos(c, gp) {
-  const o = pinOffset(c, gp);
-  return { x: c.anchorX + o.x, y: c.anchorY + o.y };
-}
-function pinRelPos(c, gp) {
-  const o = pinOffset(c, gp);
-  return { x: c.relLeft + (o.x - c.bb.minX), y: c.relTop + (c.bb.maxY - o.y) };
-}
-// Placement boxes are top-down block-relative; context boxes are page y-up.
-function relBoxOf(c) {
-  return { l: c.relLeft, t: c.relTop, r: c.relLeft + c.w, b: c.relTop + c.h };
-}
-function pageBoxOf(c) {
-  return {
-    minX: c.anchorX + c.bb.minX, maxX: c.anchorX + c.bb.maxX,
-    minY: c.anchorY + c.bb.minY, maxY: c.anchorY + c.bb.maxY,
-  };
-}
-function boxesOverlap(a, b, pad) {
-  const p = pad == null ? 0 : pad;
-  return a.l < b.r + p && a.r > b.l - p && a.t < b.b + p && a.b > b.t - p;
+  const bb = c.bb || { minX: -40, minY: -30, maxX: 40, maxY: 30 };
+  const dl = Math.abs(o.x - bb.minX), dr = Math.abs(o.x - bb.maxX);
+  const db = Math.abs(o.y - bb.minY), dt = Math.abs(o.y - bb.maxY);
+  const m = Math.min(dl, dr, db, dt);
+  if (m === dl) return 'left';
+  if (m === dr) return 'right';
+  if (m === dt) return 'top';
+  return 'bottom';
 }
 
-function placeBlock(b) {
-  const order = orderBlockComponents(b);
-  const boxes = [];
-  for (let i = 0; i < order.length; i++) {
-    const c = order[i];
-    if (i === 0) {
-      c.relLeft = BLOCK_PAD;
-      c.relTop = BLOCK_TITLE_H + BLOCK_PAD;
-      boxes.push(relBoxOf(c));
+// ---------------------------------------------------------------------------
+// 10. Multi-unit expansion (a BOM line with qty N is often referenced as
+//     R3.1..R3.4; the real library symbol only has 2 pins).  Units are derived
+//     from the referenced pin range and the symbol pin count, never from a
+//     fixed table.
+// ---------------------------------------------------------------------------
+function unitSuffix(i) {
+  let s = '';
+  let n = i;
+  do { s = String.fromCharCode(65 + (n % 26)) + s; n = Math.floor(n / 26) - 1; } while (n >= 0);
+  return s;
+}
+const instances = [];
+const unitPlans = [];
+for (const rec of matched) {
+  const pins = (rec.geom && rec.geom.pins) || [];
+  const pinCount = Math.max(1, pins.length);
+  const tokens = refPinTokens.get(rec.ref) || [];
+  const numeric = [];
+  for (const t of tokens) {
+    const n = Number(String(t).trim());
+    if (Number.isInteger(n) && n > 0) numeric.push(n);
+  }
+  const uniqueNumeric = [...new Set(numeric)].sort((a, b) => a - b);
+  let units = 1;
+  if (uniqueNumeric.length && pinCount > 1) {
+    units = Math.max(1, Math.min(32, Math.ceil(uniqueNumeric[uniqueNumeric.length - 1] / pinCount)));
+  }
+  unitPlans.push({ ref: rec.ref, pin_count: pinCount, units, referenced_pins: uniqueNumeric.length, max_pin: uniqueNumeric[uniqueNumeric.length - 1] || 0 });
+  for (let u = 0; u < units; u++) {
+    const base = u * pinCount;
+    const used = uniqueNumeric.some((n) => n > base && n <= base + pinCount);
+    if (u > 0 && !used) continue;
+    const inst = Object.assign({}, rec, {
+      unit: u, units, pinBase: base, pinCount,
+      designator: units > 1 ? rec.ref + unitSuffix(u) : rec.ref,
+      pinNets: new Map(),
+      geomPins: pins,
+    });
+    instances.push(inst);
+  }
+}
+for (const inst of instances) byRef.set(inst.designator, inst);
+const unresolved = [];
+const netLegs = new Map();
+const instNets = new Map();
+function pinForUnit(inst, token) {
+  const t = String(token == null ? '' : token).trim();
+  if (!inst.geom || !Array.isArray(inst.geom.pins)) return null;
+  let local = t;
+  if (inst.pinBase) {
+    const n = Number(t);
+    if (Number.isInteger(n) && String(n) === t) {
+      if (n <= inst.pinBase) return null;
+      local = String(n - inst.pinBase);
+    }
+  }
+  return geomPinForToken(inst, local);
+}
+for (const [name, pins] of netPins) {
+  const legs = [];
+  for (const p of pins) {
+    let owner = null;
+    let gp = null;
+    for (const inst of instances) {
+      if (inst.ref !== p.ref) continue;
+      const g = pinForUnit(inst, p.pin);
+      if (g) { owner = inst; gp = g; break; }
+    }
+    if (!owner) {
+      unresolved.push({ ref: p.ref, pin: p.pin, net: name, reason: 'pin not present on the matched symbol' });
       continue;
     }
-    let best = null;
-    for (const a of order.slice(0, i)) {
-      const links = sharedNets(a, c);
-      if (!links.length) continue;
-      for (const link of links) {
-        const agp = geomPinForToken(a, link.aPin);
-        const cgp = geomPinForToken(c, link.bPin);
-        if (!agp || !cgp) continue;
-        const aPin = pinRelPos(a, agp);
-        const cOff = pinOffset(c, cgp);
-        const cPinOff = { x: cOff.x - c.bb.minX, y: c.bb.maxY - cOff.y };
-        const side = pinSideOf(a, agp);
-        const dirs = side === 'left' ? [[-1, 0]] : side === 'right' ? [[1, 0]] : side === 'top' ? [[0, -1]] : [[0, 1]];
-        for (const [dx, dy] of dirs) {
-          for (const gap of [30, 40, 60, 80, 100, 120, 150]) {
-            for (const shift of [0, 20, -20, 40, -40, 60, -60, 80, -80]) {
-              const tx = aPin.x + dx * gap + (dy !== 0 ? shift : 0);
-              const ty = aPin.y + dy * gap + (dx !== 0 ? shift : 0);
-              const relLeft = Math.round((tx - cPinOff.x) / GRID) * GRID;
-              const relTop = Math.round((ty - cPinOff.y) / GRID) * GRID;
-              if (relLeft < BLOCK_PAD - 400) continue;
-              if (relTop < BLOCK_TITLE_H) continue;
-              const box = { l: relLeft, t: relTop, r: relLeft + c.w, b: relTop + c.h };
-              let bad = false;
-              for (const other of boxes) { if (boxesOverlap(box, other, 8)) { bad = true; break; } }
-              if (bad) continue;
-              const cost = gap + Math.abs(shift) * 0.6;
-              if (!best || cost < best.cost) best = { relLeft, relTop, cost, box };
-            }
-          }
+    const leg = { ref: owner.designator, bomRef: owner.ref, pin: p.pin, geomPin: gp, net: name, component: owner };
+    legs.push(leg);
+    if (!instNets.has(owner.designator)) instNets.set(owner.designator, new Map());
+    instNets.get(owner.designator).set(name, { pin: p.pin, geomPin: gp });
+    owner.pinNets.set(String(gp.pinNumber || ''), name);
+  }
+  netLegs.set(name, legs);
+}
+const sharedLinks = (a, b) => {
+  const out = [];
+  const na = instNets.get(a.designator);
+  const nb = instNets.get(b.designator);
+  if (!na || !nb) return out;
+  for (const [name, info] of na) {
+    if (!nb.has(name)) continue;
+    if (isPowerNet(name) || isGroundNet(name)) continue;
+    out.push({ net: name, aPin: info.geomPin, bPin: nb.get(name).geomPin });
+  }
+  return out;
+};
+const sharedNets = (a, b) => sharedLinks(a, b);
+
+// ---------------------------------------------------------------------------
+// 11. Block assignment: semantic baseline + measured net affinity
+// ---------------------------------------------------------------------------
+const baseBlocks = new Map(instances.map((c) => [c.designator, baseBlock(c.kind)]));
+for (const inst of instances) inst.block = baseBlocks.get(inst.designator);
+for (const inst of instances) {
+  if (inst.kind !== 'connector') continue;
+  const nets = instNets.get(inst.designator) || new Map();
+  const hasPower = [...nets.keys()].some((n) => isPowerNet(n) || isGroundNet(n));
+  if (hasPower && /usb|power|dc|jack|type-?c/i.test(low(inst.mpn) + ' ' + low(inst.category))) inst.block = 'POWER';
+}
+const AFFINITY_KINDS = new Set(['capacitor', 'resistor', 'resistor_network', 'potentiometer', 'crystal', 'diode', 'battery', 'switch', 'sensor']);
+for (const inst of instances) {
+  if (!AFFINITY_KINDS.has(inst.kind)) continue;
+  const votes = new Map();
+  const nets = instNets.get(inst.designator) || new Map();
+  for (const [name] of nets) {
+    if (isPowerNet(name) || isGroundNet(name)) continue;
+    const others = new Set();
+    for (const leg of (netLegs.get(name) || [])) {
+      if (leg.component === inst) continue;
+      const b = leg.component.block;
+      if (b && b !== 'PASSIVE' && b !== 'TEST' && b !== 'MISC') others.add(b);
+    }
+    for (const b of others) votes.set(b, (votes.get(b) || 0) + 2);
+    const dom = netDomain(name);
+    if (dom && dom !== 'POWER' && dom !== 'GND') votes.set(dom, (votes.get(dom) || 0) + 1);
+  }
+  if (votes.size) {
+    const ranked = [...votes.entries()].sort((a, b) => b[1] - a[1] || BLOCK_ORDER.indexOf(a[0]) - BLOCK_ORDER.indexOf(b[0]));
+    const top = ranked[0][1];
+    const tied = ranked.filter((e) => e[1] === top).map((e) => e[0]);
+    inst.block = tied.includes(inst.block) ? inst.block : ranked[0][0];
+  } else if (inst.kind === 'testpoint' || inst.kind === 'connector') {
+    inst.block = 'POWER';
+  } else if (inst.kind === 'capacitor') {
+    const val = parseValue('capacitor', inst.mpn);
+    inst.block = val && val.v <= 1e5 ? 'MCU' : 'POWER';
+  } else if (inst.kind === 'crystal') {
+    inst.block = 'MCU';
+  } else if (inst.kind === 'diode') {
+    inst.block = 'OUTPUT';
+  } else if (inst.kind === 'battery') {
+    inst.block = 'INTERFACE';
+  } else {
+    inst.block = 'PASSIVE';
+  }
+}
+const blocks = new Map();
+for (const key of BLOCK_ORDER) blocks.set(key, { key, title: BLOCK_TITLES[key] || key, components: [] });
+for (const inst of instances) {
+  if (!blocks.has(inst.block)) inst.block = 'MISC';
+  blocks.get(inst.block).components.push(inst);
+}
+const activeBlocks = [...blocks.values()].filter((b) => b.components.length);
+
+if (DRY) {
+  return {
+    ok: true,
+    dry: true,
+    matched: instances.map((p) => ({
+      ref: p.designator, bomRef: p.ref, unit: p.unit, units: p.units, mpn: p.mpn, kind: p.kind, block: p.block,
+      matchKind: p.matchKind, libName: p.libName, supplierId: p.supplierId, footprint: p.footprint,
+      symbol: p.libSymbol, w: r1(p.w), h: r1(p.h), rot: p.rot, bb: p.bb, candidates: p.candidates || [], raw: p.raw || [],
+    })),
+    missing, pendingMcu, unitPlans,
+    blocks: activeBlocks.map((b) => ({ key: b.key, title: b.title, refs: b.components.map((c) => c.designator) })),
+    log,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 12. Per-component label lanes (space reserved around each symbol)
+// ---------------------------------------------------------------------------
+const LABEL_H = 9;
+const LANE_FLAG = 24;
+const LANE_MIN = 12;
+function labelW(text) { return Math.max(12, Math.round(String(text == null ? '' : text).length * 5.0 + 5)); }
+function labelBox(x, y, text, rotation) {
+  const w = labelW(text);
+  const h = LABEL_H;
+  if (rotation === 180) return { minX: x - w, maxX: x, minY: y, maxY: y + h };
+  if (rotation === 90) return { minX: x - h, maxX: x, minY: y, maxY: y + w };
+  if (rotation === 270) return { minX: x, maxX: x + h, minY: y - w, maxY: y };
+  return { minX: x, maxX: x + w, minY: y, maxY: y + h };
+}
+function boxW(b) { return b.maxX - b.minX; }
+function boxH(b) { return b.maxY - b.minY; }
+function boxesOverlap(a, b, pad) {
+  const p = pad == null ? 0 : pad;
+  return a.minX < b.maxX + p && a.maxX > b.minX - p && a.minY < b.maxY + p && a.maxY > b.minY - p;
+}
+function boxInside(inner, outer, tol) {
+  const t = tol == null ? 0 : tol;
+  return inner.minX >= outer.minX - t && inner.maxX <= outer.maxX + t && inner.minY >= outer.minY - t && inner.maxY <= outer.maxY + t;
+}
+function unionBoxes(list) {
+  let u = null;
+  for (const b of list) {
+    if (!b) continue;
+    if (!u) u = { minX: b.minX, maxX: b.maxX, minY: b.minY, maxY: b.maxY };
+    else {
+      u.minX = Math.min(u.minX, b.minX); u.maxX = Math.max(u.maxX, b.maxX);
+      u.minY = Math.min(u.minY, b.minY); u.maxY = Math.max(u.maxY, b.maxY);
+    }
+  }
+  return u;
+}
+for (const inst of instances) {
+  inst.laneL = LANE_MIN; inst.laneR = LANE_MIN; inst.laneT = LANE_MIN; inst.laneB = LANE_MIN;
+  for (const gp of (inst.geom && inst.geom.pins) || []) {
+    const side = pinSideOf(inst, gp);
+    const net = inst.pinNets.get(String(gp.pinNumber || ''));
+    const sig = net && !isPowerNet(net) && !isGroundNet(net);
+    const need = sig ? labelW(net) + 8 : LANE_FLAG;
+    if (side === 'left') inst.laneL = Math.max(inst.laneL, need);
+    else if (side === 'right') inst.laneR = Math.max(inst.laneR, need);
+    else if (side === 'top') inst.laneT = Math.max(inst.laneT, need);
+    else inst.laneB = Math.max(inst.laneB, need);
+  }
+}
+function laneBox(inst) {
+  return {
+    minX: inst.bx - inst.laneL, maxX: inst.bx + inst.w + inst.laneR,
+    minY: inst.by - inst.laneB, maxY: inst.by + inst.h + inst.laneT,
+  };
+}
+function bodyBox(inst) {
+  return { minX: inst.bx, maxX: inst.bx + inst.w, minY: inst.by, maxY: inst.by + inst.h };
+}
+function pinPos(inst, gp) {
+  const o = pinOffset(inst, gp);
+  return { x: inst.bx - inst.bb.minX + o.x, y: inst.by - inst.bb.minY + o.y };
+}
+
+// ---------------------------------------------------------------------------
+// 13. Compact placement inside a block: core first, then connectivity-driven
+//     ring candidates with a compacting cost.  No coordinate tables.
+// ---------------------------------------------------------------------------
+const MIN_GAP = 26;
+const W_TARGET = 520;
+const H_TARGET = 268;
+const MAX_SPREAD = 760;
+function placeBlock(b) {
+  const pinCountOf = (c) => (c.geom && c.geom.pins ? c.geom.pins.length : 0);
+  const items = b.components.slice().sort((a, z) => pinCountOf(z) - pinCountOf(a) || (z.w * z.h) - (a.w * a.h) || String(a.designator).localeCompare(String(z.designator)));
+  const placed = [];
+  const core = items[0];
+  core.bx = 0; core.by = 0; core.eb = laneBox(core);
+  placed.push(core);
+  const coreEb = laneBox(core);
+  const coreH = coreEb.maxY - coreEb.minY;
+  const coreW = coreEb.maxX - coreEb.minX;
+  const centerOf = () => { const u = unionBoxes(placed.map((p) => p.eb)); return { x: (u.minX + u.maxX) / 2, y: (u.minY + u.maxY) / 2 }; };
+  const rest = items.slice(1);
+  while (rest.length) {
+    let bestI = 0;
+    let bestScore = -1;
+    for (let i = 0; i < rest.length; i++) {
+      let sc = 0;
+      for (const p of placed) sc += sharedLinks(p, rest[i]).length * 10;
+      sc += (rest[i].w * rest[i].h) / 4000;
+      if (sc > bestScore) { bestScore = sc; bestI = i; }
+    }
+    const c = rest.splice(bestI, 1)[0];
+    const cands = [];
+    const ebW = c.w + c.laneL + c.laneR;
+    const ebH = c.h + c.laneB + c.laneT;
+    const before = unionBoxes(placed.map((p) => p.eb));
+    const areaBefore = boxW(before) * boxH(before);
+    const costOf = (eb) => {
+      const u = unionBoxes([...placed.map((p) => p.eb), eb]);
+      const uw = boxW(u), uh = boxH(u);
+      let cost = (uw * uh - areaBefore) / 60;
+      cost += (uw + uh) * 0.15;
+      cost += Math.abs(uw - 1.55 * uh) * 0.8;
+      cost += Math.max(0, uh - (coreH + 24)) * 90 + Math.max(0, uw - W_TARGET) * 30;
+      return { cost, uw, uh };
+    };
+    const tryEb = (ex, ey) => {
+      if (!Number.isFinite(ex) || !Number.isFinite(ey)) return;
+      const eb = { minX: ex, maxX: ex + ebW, minY: ey, maxY: ey + ebH };
+      for (const p of placed) if (boxesOverlap(eb, p.eb, MIN_GAP)) return;
+      if (Math.abs(ex + ebW / 2) > MAX_SPREAD || Math.abs(ey + ebH / 2) > MAX_SPREAD) return;
+      const bx = ex + c.laneL, by = ey + c.laneB;
+      let { cost } = costOf(eb);
+      let aligned = 0;
+      for (const p of placed) {
+        for (const link of sharedLinks(p, c)) {
+          const pp = pinPos(p, link.aPin);
+          const o = rotateOffset(Number(link.bPin.x) || 0, Number(link.bPin.y) || 0, c.rot || 0);
+          const cp = { x: bx - c.bb.minX + o[0], y: by - c.bb.minY + o[1] };
+          const d = Math.abs(pp.x - cp.x) + Math.abs(pp.y - cp.y);
+          cost += Math.min(d, 220) * 0.10;
+          if (d < 30) aligned++;
         }
       }
+      cost -= aligned * 6;
+      cands.push({ bx, by, cost });
+    };
+    const xs = new Set([-c.laneL]);
+    for (const p of placed) {
+      xs.add(p.eb.minX);
+      xs.add(p.eb.maxX - ebW);
+      xs.add(p.eb.maxX + MIN_GAP);
+      xs.add(p.eb.minX - MIN_GAP - ebW);
     }
-    if (!best) {
-      const maxB = boxes.reduce((m, x) => Math.max(m, x.b), BLOCK_TITLE_H + BLOCK_PAD);
-      const maxR = boxes.reduce((m, x) => Math.max(m, x.r), BLOCK_PAD);
-      let relLeft = BLOCK_PAD;
-      let relTop = maxB + 40;
-      // wrap to the right when the row gets too tall for a sheet
-      if (relTop > 520) { relTop = BLOCK_TITLE_H + BLOCK_PAD; relLeft = maxR + 40; }
-      // find the first free spot in the current row
-      for (let k = 0; k < 40; k++) {
-        const box = { l: relLeft, t: relTop, r: relLeft + c.w, b: relTop + c.h };
-        if (!boxes.some((o) => boxesOverlap(box, o, 8))) { best = { relLeft, relTop, box }; break; }
-        relLeft += 40;
+    const lowest = placed.reduce((m, p) => Math.min(m, p.eb.minY), 0);
+    for (const ex of xs) {
+      let ey = lowest - MIN_GAP - ebH;
+      for (let iter = 0; iter < 40; iter++) {
+        const eb = { minX: ex, maxX: ex + ebW, minY: ey, maxY: ey + ebH };
+        const hit = placed.find((p) => boxesOverlap(eb, p.eb, MIN_GAP));
+        if (!hit) break;
+        ey = hit.eb.maxY + MIN_GAP;
       }
-      if (!best) best = { relLeft, relTop, box: { l: relLeft, t: relTop, r: relLeft + c.w, b: relTop + c.h } };
+      tryEb(ex, ey);
+      for (const p of placed) {
+        tryEb(ex, p.eb.minY);
+        tryEb(ex, p.eb.maxY + MIN_GAP);
+        tryEb(ex, p.eb.minY - MIN_GAP - ebH);
+      }
     }
-    c.relLeft = best.relLeft; c.relTop = best.relTop;
-    boxes.push(best.box);
+    for (const p of placed) {
+      let near = null;
+      for (const link of sharedLinks(p, c)) {
+        const pp = pinPos(p, link.aPin);
+        const o = rotateOffset(Number(link.bPin.x) || 0, Number(link.bPin.y) || 0, c.rot || 0);
+        const d = Math.abs(pp.x - (p.bx - c.bb.minX + o[0])) + Math.abs(pp.y - (p.by - c.bb.minY + o[1]));
+        if (!near || d < near.d) near = { pp, o, d };
+      }
+      if (near) {
+        const relY = near.o[1] - c.bb.minY;
+        const relX = near.o[0] - c.bb.minX;
+        const by = near.pp.y - relY;
+        const bx = near.pp.x - relX;
+        tryEb(p.eb.maxX + MIN_GAP, by - c.laneB);
+        tryEb(p.eb.minX - MIN_GAP - ebW, by - c.laneB);
+        tryEb(bx - c.laneL, p.eb.maxY + MIN_GAP);
+        tryEb(bx - c.laneL, p.eb.minY - MIN_GAP - ebH);
+      }
+    }
+    cands.sort((a, z) => a.cost - z.cost);
+    let best = cands[0];
+    if (!best) {
+      const u = unionBoxes(placed.map((p) => p.eb));
+      best = { bx: u.maxX + MIN_GAP, by: u.minY };
+      note('placement fallback for ' + c.designator);
+    }
+    c.bx = best.bx; c.by = best.by;
+    c.eb = laneBox(c);
+    placed.push(c);
   }
-  const minL = Math.min(...order.map((c) => c.relLeft));
-  const minT = Math.min(...order.map((c) => c.relTop));
-  for (const c of order) {
-    c.relLeft += BLOCK_PAD - minL;
-    c.relTop += BLOCK_TITLE_H + BLOCK_PAD - minT;
-    c.anchorX = c.relLeft - c.bb.minX;
-    c.anchorY = PAGE_H - c.relTop - c.bb.maxY;
-  }
-  // Snap anchors so the symbol's pins land on the schematic grid (10 units).
-  for (const c of order) {
-    const rxs = [], rys = [];
+  // Snap so that every symbol pin lands on the 10 unit schematic grid (per axis).
+  for (const c of items) {
+    const xs = [], ys = [];
     for (const gp of (c.geom && c.geom.pins) || []) {
-      const o = pinOffset(c, gp);
-      rxs.push(o.x); rys.push(o.y);
+      const o = rotateOffset(Number(gp.x) || 0, Number(gp.y) || 0, c.rot || 0);
+      xs.push(c.bx + o[0] - c.bb.minX);
+      ys.push(c.by + o[1] - c.bb.minY);
     }
-    if (!rxs.length) continue;
-    const dx = gridShift(rxs, GRID);
-    const dy = gridShift(rys, GRID);
+    if (!xs.length) continue;
+    const dx = gridShift(xs, GRID, true);
+    const dy = gridShift(ys, GRID, true);
     if (dx > 0.05 || dy > 0.05) {
-      c.relLeft += dx; c.relTop -= dy;
-      c.anchorX += dx; c.anchorY += dy;
+      c.bx += dx;
+      c.by += dy;
+      c.eb = laneBox(c);
     }
   }
-  b.content = {
-    minX: Math.min(...order.map((c) => c.relLeft)),
-    maxX: Math.max(...order.map((c) => c.relLeft + c.w)),
-    minY: Math.min(...order.map((c) => PAGE_H - c.relTop - c.h)),
-    maxY: Math.max(...order.map((c) => PAGE_H - c.relTop)),
-  };
+  b.placedOk = true;
 }
 for (const b of activeBlocks) placeBlock(b);
 
 // ---------------------------------------------------------------------------
-// 12. Connectivity planning in block-relative page coordinates
+// 14. Orthogonal routing inside a block (A* on the 10 unit grid)
 // ---------------------------------------------------------------------------
-function resolveGeomLeg(leg) {
-  const c = byRef.get(leg.ref);
-  if (!c || !c.geom) return null;
-  const gp = geomPinForToken(c, leg.pin);
-  if (!gp) return null;
-  return { ref: leg.ref, component: c, geomPin: gp, net: leg.net, block: c.block, page: 0 };
-}
-const netLegs = new Map();
-for (const [name, pins] of netPins) {
-  const legs = [];
-  for (const p of pins) {
-    const leg = resolveGeomLeg({ ref: p.ref, pin: p.pin, net: name });
-    if (leg) legs.push(leg);
+function gridIndex(v) { return Math.round(v / GRID); }
+function gridValue(i) { return i * GRID; }
+function cellKey(ix, iy) { return ix + ',' + iy; }
+function makeRouter(block) {
+  const comps = block.components.map((c) => ({
+    ref: c.designator,
+    body: { minX: c.bx, maxX: c.bx + c.w, minY: c.by, maxY: c.by + c.h },
+    lane: { minX: c.bx - c.laneL, maxX: c.bx + c.w + c.laneR, minY: c.by - c.laneB, maxY: c.by + c.h + c.laneT },
+  }));
+  const pins = new Map();
+  const all = [];
+  for (const c of block.components) {
+    for (const gp of (c.geom && c.geom.pins) || []) {
+      const p = pinPos(c, gp);
+      const k = cellKey(gridIndex(p.x), gridIndex(p.y));
+      if (!pins.has(k)) pins.set(k, c.designator);
+      all.push({ k, ref: c.designator, x: p.x, y: p.y });
+    }
   }
-  if (legs.length) netLegs.set(name, legs);
+  const u = unionBoxes(block.components.map(bodyBox));
+  return {
+    comps, pins, all,
+    bounds: { minX: u.minX - 40, maxX: u.maxX + 40, minY: u.minY - 40, maxY: u.maxY + 40 },
+    used: new Map(),
+  };
 }
-
-// Segment helpers in block-relative coordinates.
-function segVert(s) { return Math.abs(s.x1 - s.x2) < EPS; }
-function segCollinearOverlap(a, b) {
-  const av = segVert(a), bv = segVert(b);
-  if (av !== bv) return false;
-  if (av) {
-    if (Math.abs(a.x1 - b.x1) > EPS) return false;
-    const a0 = Math.min(a.y1, a.y2), a1 = Math.max(a.y1, a.y2), b0 = Math.min(b.y1, b.y2), b1 = Math.max(b.y1, b.y2);
-    return Math.min(a1, b1) - Math.max(a0, b0) > EPS;
+function cellBlocked(r, ix, iy, netName, allowed) {
+  const x = gridValue(ix), y = gridValue(iy);
+  if (x < r.bounds.minX || x > r.bounds.maxX || y < r.bounds.minY || y > r.bounds.maxY) return true;
+  if (allowed) return false;
+  const k = cellKey(ix, iy);
+  for (const c of r.comps) {
+    if (x > c.body.minX - 2 && x < c.body.maxX + 2 && y > c.body.minY - 2 && y < c.body.maxY + 2) return true;
   }
-  if (Math.abs(a.y1 - b.y1) > EPS) return false;
-  const a0 = Math.min(a.x1, a.x2), a1 = Math.max(a.x1, a.x2), b0 = Math.min(b.x1, b.x2), b1 = Math.max(b.x1, b.x2);
-  return Math.min(a1, b1) - Math.max(a0, b0) > EPS;
+  const usedNet = r.used.get(k);
+  if (usedNet && !allowed) return true;
+  return false;
 }
-function segCross(a, b) {
-  const av = segVert(a), bv = segVert(b);
-  if (av === bv) return false;
-  const v = av ? a : b, h = av ? b : a;
-  const x = v.x1, y = h.y1;
-  const vy0 = Math.min(v.y1, v.y2), vy1 = Math.max(v.y1, v.y2);
-  const hx0 = Math.min(h.x1, h.x2), hx1 = Math.max(h.x1, h.x2);
-  return x > hx0 + EPS && x < hx1 - EPS && y > vy0 + EPS && y < vy1 - EPS;
+function pointOnSegment(px, py, a, b, tol) {
+  const t = tol == null ? 0.6 : tol;
+  const x0 = Math.min(a.x, b.x), x1 = Math.max(a.x, b.x);
+  const y0 = Math.min(a.y, b.y), y1 = Math.max(a.y, b.y);
+  return px >= x0 - t && px <= x1 + t && py >= y0 - t && py <= y1 + t;
 }
-function pointOnSeg(px, py, s, tol) {
-  const t = tol == null ? EPS : tol;
-  if (segVert(s)) {
-    if (Math.abs(px - s.x1) > t) return false;
-    const y0 = Math.min(s.y1, s.y2), y1 = Math.max(s.y1, s.y2);
-    return py >= y0 - t && py <= y1 + t;
+// A path must never run through a foreign pin: that would be a silent short.
+function pathHitsForeignPin(r, path, endpointKeys) {
+  for (let i = 0; i + 1 < path.length; i++) {
+    for (const pin of r.all) {
+      if (endpointKeys.has(pin.k)) continue;
+      const px = pin.x, py = pin.y;
+      if (pointOnSegment(px, py, path[i], path[i + 1], 0.6)) {
+        if ((Math.abs(px - path[i].x) < 0.6 && Math.abs(py - path[i].y) < 0.6) || (Math.abs(px - path[i + 1].x) < 0.6 && Math.abs(py - path[i + 1].y) < 0.6)) continue;
+        return { ref: pin.ref, x: px, y: py };
+      }
+    }
   }
-  if (Math.abs(py - s.y1) > t) return false;
-  const x0 = Math.min(s.x1, s.x2), x1 = Math.max(s.x1, s.x2);
-  return px >= x0 - t && px <= x1 + t;
+  return null;
 }
-function segHitsBox(s, box, pad) {
-  const p = pad == null ? 3 : pad;
-  const bx0 = box.minX - p, bx1 = box.maxX + p, by0 = box.minY - p, by1 = box.maxY + p;
-  if (segVert(s)) {
-    const x = s.x1, y0 = Math.min(s.y1, s.y2), y1 = Math.max(s.y1, s.y2);
-    return x >= bx0 && x <= bx1 && Math.min(y1, by1) - Math.max(y0, by0) > EPS;
+function lanePenalty(r, ix, iy) {
+  const x = gridValue(ix), y = gridValue(iy);
+  for (const c of r.comps) {
+    if (x > c.lane.minX && x < c.lane.maxX && y > c.lane.minY && y < c.lane.maxY) {
+      if (!(x > c.body.minX && x < c.body.maxX && y > c.body.minY && y < c.body.maxY)) return 3;
+    }
   }
-  const y = s.y1, x0 = Math.min(s.x1, s.x2), x1 = Math.max(s.x1, s.x2);
-  return y >= by0 && y <= by1 && Math.min(x1, bx1) - Math.max(x0, bx0) > EPS;
+  return 0;
 }
-
-function planSegments(net, pts) {
-  const segs = [];
+function astar(r, netName, from, to) {
+  const dbg = { expanded: 0, startOk: true, endOk: true, neighbours: [] };
+  const sx = gridIndex(from.x), sy = gridIndex(from.y);
+  const tx = gridIndex(to.x), ty = gridIndex(to.y);
+  const allow = new Set([cellKey(sx, sy), cellKey(tx, ty)]);
+  if (sx === tx && sy === ty) return { path: [from], dbg };
+  const open = [];
+  const push = (node) => {
+    open.push(node);
+    let i = open.length - 1;
+    while (i > 0) {
+      const parent = (i - 1) >> 1;
+      if (open[parent].f <= open[i].f) break;
+      const tmp = open[parent]; open[parent] = open[i]; open[i] = tmp; i = parent;
+    }
+  };
+  const pop = () => {
+    const top = open[0];
+    const last = open.pop();
+    if (open.length && last) {
+      open[0] = last;
+      let i = 0;
+      for (;;) {
+        const l = i * 2 + 1, rr = l + 1;
+        let m = i;
+        if (l < open.length && open[l].f < open[m].f) m = l;
+        if (rr < open.length && open[rr].f < open[m].f) m = rr;
+        if (m === i) break;
+        const tmp = open[m]; open[m] = open[i]; open[i] = tmp; i = m;
+      }
+    }
+    return top;
+  };
+  const best = new Map();
+  push({ x: sx, y: sy, dir: -1, g: 0, f: Math.abs(tx - sx) + Math.abs(ty - sy), prev: null });
+  best.set(cellKey(sx, sy) + '|' + (-1), 0);
+  const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+  let guard = 0;
+  while (open.length && guard++ < 20000) {
+    const cur = pop();
+    if (cur.x === tx && cur.y === ty) {
+      const pts = [];
+      let n = cur;
+      while (n) { pts.push({ x: gridValue(n.x), y: gridValue(n.y) }); n = n.prev; }
+      pts.reverse();
+      dbg.expanded = guard;
+      return { path: simplifyPath(pts), dbg };
+    }
+    for (let d = 0; d < 4; d++) {
+      const nx = cur.x + dirs[d][0], ny = cur.y + dirs[d][1];
+      if (nx < gridIndex(r.bounds.minX) || nx > gridIndex(r.bounds.maxX)) continue;
+      if (ny < gridIndex(r.bounds.minY) || ny > gridIndex(r.bounds.maxY)) continue;
+      const isEnd = (nx === tx && ny === ty);
+      if (cellBlocked(r, nx, ny, netName, isEnd || (nx === sx && ny === sy))) continue;
+      const step = 1 + lanePenalty(r, nx, ny) + ((cur.dir !== -1 && cur.dir !== d) ? 2 : 0);
+      const g = cur.g + step;
+      const key = cellKey(nx, ny) + '|' + d;
+      if (best.has(key) && best.get(key) <= g) continue;
+      best.set(key, g);
+      push({ x: nx, y: ny, dir: d, g, f: g + Math.abs(tx - nx) + Math.abs(ty - ny), prev: cur });
+    }
+  }
+  dbg.expanded = guard;
+  for (const [dx, dy] of dirs) {
+    const nx = sx + dx, ny = sy + dy;
+    dbg.neighbours.push({ dx, dy, blocked: cellBlocked(r, nx, ny, netName, false), pin: r.pins.get(cellKey(nx, ny)) || null });
+  }
+  return { path: null, dbg };
+}
+function simplifyPath(pts) {
+  if (pts.length < 3) return pts;
+  const out = [pts[0]];
+  for (let i = 1; i < pts.length - 1; i++) {
+    const a = out[out.length - 1], b = pts[i], c = pts[i + 1];
+    const collinear = (Math.abs(a.x - b.x) < EPS && Math.abs(b.x - c.x) < EPS) || (Math.abs(a.y - b.y) < EPS && Math.abs(b.y - c.y) < EPS);
+    if (!collinear) out.push(b);
+  }
+  out.push(pts[pts.length - 1]);
+  return out;
+}
+function markPath(r, pts) {
   for (let i = 0; i + 1 < pts.length; i++) {
     const a = pts[i], b = pts[i + 1];
-    if (Math.abs(a.x - b.x) < EPS && Math.abs(a.y - b.y) < EPS) continue;
-    if (Math.abs(a.x - b.x) > EPS && Math.abs(a.y - b.y) > EPS) return null;
-    segs.push({ net, x1: a.x, y1: a.y, x2: b.x, y2: b.y });
+    const dx = Math.sign(b.x - a.x), dy = Math.sign(b.y - a.y);
+    let x = gridIndex(a.x), y = gridIndex(a.y);
+    const ex = gridIndex(b.x), ey = gridIndex(b.y);
+    let guard = 0;
+    while ((x !== ex || y !== ey) && guard++ < 400) {
+      r.used.set(cellKey(x, y), true);
+      x += dx; y += dy;
+    }
+    r.used.set(cellKey(ex, ey), true);
   }
-  return segs;
 }
 
-// Collision context for one block. Segments and pins are in relative page coords.
-function makeBlockContext(b) {
-  const comps = b.components.map((c) => ({ c, box: pageBoxOf(c) }));
-  const pins = [];
-  for (const c of b.components) {
-    for (const gp of (c.geom && c.geom.pins) || []) {
-      pins.push({ ref: c.ref, x: c.anchorX + pinOffset(c, gp).x, y: c.anchorY + pinOffset(c, gp).y });
-    }
-  }
-  return { comps, pins, segs: [] };
-}
-function pathBadSegs(segs, ctx, ownRefs, endpointPins) {
-  let bad = 0, cross = 0;
-  for (const s of segs) {
-    for (const { c, box } of ctx.comps) {
-      // A symbol's own body is allowed: some symbols (test points, crystals)
-      // place the pin inside the body and the escape must cross it.
-      if (ownRefs.includes(c.ref)) continue;
-      if (segHitsBox(s, box, 3)) { bad++; break; }
-    }
-    for (const o of ctx.segs) {
-      if (segCollinearOverlap(s, o)) { bad++; break; }
-      if (segCross(s, o)) cross++;
-      if (o.net !== s.net && (pointOnSeg(o.x1, o.y1, s, 0.6) || pointOnSeg(o.x2, o.y2, s, 0.6))) { bad++; break; }
-    }
-    for (const p of ctx.pins) {
-      if ((endpointPins || []).some((e) => Math.abs(e.x - p.x) < 0.6 && Math.abs(e.y - p.y) < 0.6)) continue;
-      if (pointOnSeg(p.x, p.y, s, 0.6)) { bad++; break; }
-    }
-    if (Math.min(s.x1, s.x2) < LABEL_MARGIN || Math.max(s.x1, s.x2) > PAGE_W - LABEL_MARGIN) bad += 0;
-  }
-  return { bad, cross };
-}
-
-function routePair(ctx, aLeg, bLeg, net) {
-  const ac = aLeg.component, bc = bLeg.component;
-  const aPin = pinPagePos(ac, aLeg.geomPin);
-  const bPin = pinPagePos(bc, bLeg.geomPin);
-  const aSide = pinSideOf(ac, aLeg.geomPin);
-  const bSide = pinSideOf(bc, bLeg.geomPin);
-  const dirOf = (side) => side === 'left' ? [-1, 0] : side === 'right' ? [1, 0] : side === 'top' ? [0, 1] : [0, -1];
-  const ad = dirOf(aSide), bd = dirOf(bSide);
-  const own = [ac.ref, bc.ref];
-  const candidates = [];
-  const push = (aEsc, bEsc, mid) => {
-    const pts = [aPin, aEsc, ...mid, bEsc, bPin];
-    const segs = planSegments(net, pts);
-    if (!segs) return;
-    const scored = pathBadSegs(segs, ctx, own, [aPin, bPin]);
-    const len = segs.reduce((a, s) => a + Math.abs(s.x2 - s.x1) + Math.abs(s.y2 - s.y1), 0);
-    candidates.push({ segs, bad: scored.bad, cross: scored.cross, len });
-  };
-  for (const ea of [ESCAPE, 20, 30, 40]) {
-    for (const eb of [ESCAPE, 20, 30, 40]) {
-      const aEsc = { x: aPin.x + ad[0] * ea, y: aPin.y + ad[1] * ea };
-      const bEsc = { x: bPin.x + bd[0] * eb, y: bPin.y + bd[1] * eb };
-      const midY = (aEsc.y + bEsc.y) / 2;
-      const midX = (aEsc.x + bEsc.x) / 2;
-      push(aEsc, bEsc, []);
-      push(aEsc, bEsc, [{ x: bEsc.x, y: aEsc.y }]);
-      push(aEsc, bEsc, [{ x: aEsc.x, y: bEsc.y }]);
-      for (const off of [0, 20, -20, 40, -40, 60, -60, 80, -80, 100, -100]) {
-        push(aEsc, bEsc, [{ x: aEsc.x, y: midY + off }, { x: bEsc.x, y: midY + off }]);
-        push(aEsc, bEsc, [{ x: midX + off, y: aEsc.y }, { x: midX + off, y: bEsc.y }]);
-      }
-    }
-  }
-  candidates.sort((x, y) => (x.bad * 1e6 + x.cross * 1e4 + x.len) - (y.bad * 1e6 + y.cross * 1e4 + y.len));
-  const best = candidates[0];
-  if (!best || best.bad > 0 || best.cross > 0) return null;
-  return best.segs;
-}
-
-function segsToPts(segs) {
-  const pts = [];
-  for (let i = 0; i < segs.length; i++) {
-    if (i === 0) pts.push([segs[i].x1, segs[i].y1]);
-    pts.push([segs[i].x2, segs[i].y2]);
-  }
-  return pts;
-}
-function samePt(a, b) { return Math.abs(a[0] - b[0]) < EPS && Math.abs(a[1] - b[1]) < EPS; }
-function routeLocalGroup(ctx, legs, net) {
-  if (legs.length < 2) return { wired: [], labels: legs.slice(), branches: 0, wires: [], failed: [] };
-  const wired = [];
-  const labels = [];
-  const failed = [];
-  const chains = [];
-  const pending = legs.slice();
-  const anchorRef = legs.reduce((best, l) => {
-    const n = (l.component.geom && l.component.geom.pins ? l.component.geom.pins.length : 0);
-    const bn = (best.component.geom && best.component.geom.pins ? best.component.geom.pins.length : 0);
-    return n > bn ? l : best;
-  }, legs[0]).component.ref;
-  let seed = null;
-  const pairs = [];
-  for (let i = 0; i < pending.length; i++) {
-    for (let j = i + 1; j < pending.length; j++) {
-      const a = pinPagePos(pending[i].component, pending[i].geomPin);
-      const b = pinPagePos(pending[j].component, pending[j].geomPin);
-      const anchorBonus = (pending[i].component.ref === anchorRef ? 1 : 0) + (pending[j].component.ref === anchorRef ? 1 : 0);
-      pairs.push({ i, j, d: Math.abs(a.x - b.x) + Math.abs(a.y - b.y) - anchorBonus * 500 });
-    }
-  }
-  pairs.sort((a, b) => a.d - b.d);
-  for (const pair of pairs) {
-    const segs = routePair(ctx, pending[pair.i], pending[pair.j], net);
-    if (segs) { seed = { pair, segs }; break; }
-  }
-  if (!seed) {
-    for (const leg of legs) labels.push(leg);
-    return { wired, labels, branches: 0, wires: [], failed: legs.slice() };
-  }
-  const aLeg = pending[seed.pair.i], bLeg = pending[seed.pair.j];
-  ctx.segs.push(...seed.segs);
-  const seedPts = segsToPts(seed.segs);
-  chains.push({ pts: seedPts, refs: [aLeg, bLeg] });
-  wired.push(aLeg, bLeg);
-  const remaining = legs.filter((l) => l !== aLeg && l !== bLeg);
-  let branches = 1;
-  for (const leg of remaining) {
-    let done = false;
-    const targets = wired.slice().sort((x, y) => {
-      const px = pinPagePos(leg.component, leg.geomPin);
-      const ax = pinPagePos(x.component, x.geomPin);
-      const ay = pinPagePos(y.component, y.geomPin);
-      return (Math.abs(px.x - ax.x) + Math.abs(px.y - ax.y)) - (Math.abs(px.x - ay.x) + Math.abs(px.y - ay.y));
-    });
-    for (const t of targets) {
-      const segs = routePair(ctx, t, leg, net);
-      if (!segs) continue;
-      const routePts = segsToPts(segs); // starts at the target pin, ends at the new pin
-      const targetPin = [routePts[0][0], routePts[0][1]];
-      let attached = false;
-      for (const chain of chains) {
-        const first = chain.pts[0];
-        const last = chain.pts[chain.pts.length - 1];
-        if (samePt(first, targetPin)) {
-          chain.pts = routePts.slice().reverse().concat(chain.pts.slice(1));
-          chain.refs.push(leg);
-          attached = true;
-        } else if (samePt(last, targetPin)) {
-          chain.pts = chain.pts.concat(routePts.slice(1));
-          chain.refs.push(leg);
-          attached = true;
-        }
-        if (attached) break;
-      }
-      if (!attached) chains.push({ pts: routePts, refs: [t, leg] });
-      ctx.segs.push(...segs);
-      wired.push(leg);
-      branches++;
-      done = true;
-      break;
-    }
-    if (!done) { labels.push(leg); failed.push(leg); }
-  }
-  return { wired, labels, branches, wires: chains.map((c) => ({ pts: c.pts, net })), failed };
-}
-
-const connectivityPlan = { directNets: [], localBranches: 0, failedRoutes: [], labels: [] };
+// ---------------------------------------------------------------------------
+// 15. Connectivity plan: direct wires first, net labels for the rest
+// ---------------------------------------------------------------------------
+const connectivityPlan = { directNets: [], localBranches: 0, failedRoutes: [], labelConflicts: [], wires: 0, labels: 0 };
 for (const b of activeBlocks) {
-  b.ctx = makeBlockContext(b);
+  b.ctx = makeRouter(b);
+  b.wirePaths = [];
   b.labelLegs = [];
-  b.wirePolylines = [];
+  const wired = new Map(); // net -> Set(designator|pin)
   for (const [name, legs] of netLegs) {
     if (isPowerNet(name) || isGroundNet(name)) continue;
     const group = legs.filter((l) => l.component.block === b.key);
     if (!group.length) continue;
-    if (group.length >= 2) {
-      const res = routeLocalGroup(b.ctx, group, name);
-      connectivityPlan.localBranches += res.branches;
-      for (const w of res.wires) b.wirePolylines.push(w);
-      if (res.wired.length >= 2) {
-        connectivityPlan.directNets.push({ net: name, block: b.key, legs: res.wired.map((l) => l.ref + '.' + l.geomPin.pinNumber) });
-      }
-      for (const leg of res.labels) b.labelLegs.push(leg);
-      if (res.failed.length) connectivityPlan.failedRoutes.push({ net: name, block: b.key, legs: res.failed.map((l) => l.ref + '.' + l.geomPin.pinNumber) });
-    } else {
+    if (group.length < 2) {
       b.labelLegs.push(group[0]);
+      continue;
+    }
+    if (group.length !== legs.length) {
+      // A net that spans blocks uses net labels only: mixing a named wire with
+      // same-named labels on one net triggers the EDA ONENETNAME rule.
+      for (const leg of group) b.labelLegs.push(leg);
+      continue;
+    }
+    const ptsOf = (l) => pinPos(l.component, l.geomPin);
+    const edges = [];
+    for (let i = 0; i < group.length; i++) {
+      for (let j = i + 1; j < group.length; j++) {
+        const a = ptsOf(group[i]), c = ptsOf(group[j]);
+        edges.push({ i, j, d: Math.abs(a.x - c.x) + Math.abs(a.y - c.y) });
+      }
+    }
+    edges.sort((x, y) => x.d - y.d);
+    const parent = group.map((_, i) => i);
+    const find = (i) => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
+    const routedLegs = new Set();
+    let routedEdges = 0;
+    for (const e of edges) {
+      const ri = find(e.i), rj = find(e.j);
+      if (ri === rj) continue;
+      parent[ri] = rj;
+      const a = group[e.i], c = group[e.j];
+      const res = astar(b.ctx, name, ptsOf(a), ptsOf(c));
+      let path = res && res.path;
+      if (path) {
+        const pa = ptsOf(a), pc = ptsOf(c);
+        const endKeys = new Set([cellKey(gridIndex(pa.x), gridIndex(pa.y)), cellKey(gridIndex(pc.x), gridIndex(pc.y))]);
+        const hit = pathHitsForeignPin(b.ctx, path, endKeys);
+        if (hit) {
+          path = null;
+          note('route rejected (foreign pin) ' + name + ' :: ' + hit.ref + ' @ ' + hit.x + ',' + hit.y);
+        }
+      }
+      if (!path) {
+        connectivityPlan.failedRoutes.push({ net: name, block: b.key, legs: [a.ref + '.' + a.geomPin.pinNumber, c.ref + '.' + c.geomPin.pinNumber], reason: 'no orthogonal path without crossing another net', from: ptsOf(a), to: ptsOf(c), dbg: (res && res.dbg) || null });
+        continue;
+      }
+      markPath(b.ctx, path);
+      b.wirePaths.push({ net: name, pts: path });
+      routedEdges++;
+      routedLegs.add(a.designator || a.ref);
+      routedLegs.add(c.designator || c.ref);
+    }
+    for (const leg of group) {
+      if (routedLegs.has(leg.designator || leg.ref) || routedLegs.has(leg.ref)) continue;
+      b.labelLegs.push(leg);
+    }
+    if (routedEdges) {
+      connectivityPlan.directNets.push({ net: name, block: b.key, edges: routedEdges, legs: group.map((l) => l.ref + '.' + l.geomPin.pinNumber) });
+      connectivityPlan.localBranches += routedEdges;
     }
   }
 }
+const directNetNames = [...new Set(connectivityPlan.directNets.map((d) => d.net))];
 
 // ---------------------------------------------------------------------------
-// 13. Label planning with collision-free fan-out (no stacked text)
+// 16. Net-label planning: horizontal on left/right pins, vertical on top /
+//     bottom pins, pushed outward (grid multiples only) until collision free.
 // ---------------------------------------------------------------------------
-function labelSize(text) {
-  const s = String(text || '');
-  return { w: Math.max(12, Math.round(s.length * LABEL_FONT * 0.58)), h: LABEL_FONT };
-}
-function labelBox(x, y, text, rotation) {
-  const { w, h } = labelSize(text);
-  if (rotation === 180) return { minX: x - w, maxX: x, minY: y - h, maxY: y };
-  if (rotation === 90) return { minX: x - h, maxX: x, minY: y, maxY: y + w };
-  if (rotation === 270) return { minX: x - h, maxX: x, minY: y - w, maxY: y };
-  return { minX: x, maxX: x + w, minY: y, maxY: y + h };
-}
-function boxOverlapBox(a, b, pad) {
-  const p = pad == null ? 2 : pad;
-  return a.minX < b.maxX + p && a.maxX > b.minX - p && a.minY < b.maxY + p && a.maxY > b.minY - p;
-}
-function boxInsidePage(box) {
-  // Planning happens in block-provisional coordinates; the block is shifted to
-  // a page margin when packed, so only absurd extents are rejected here.
-  return box.maxX - box.minX < 400 && box.maxY - box.minY < 400;
-}
-function stubHits(segs, leg, b) {
-  for (const s of segs) {
-    for (const { c, box } of b.ctx.comps) {
-      if (c.ref === leg.ref) continue;
-      if (segHitsBox(s, box, 3)) return true;
-    }
-    for (const o of b.ctx.segs) {
-      if (o.net === leg.net) continue;
-      if (segCollinearOverlap(s, o)) return true;
-      if (segCross(s, o)) return true;
-    }
-    for (const p of b.ctx.pins) {
-      if (Math.abs(p.x - leg.pin.x) < 0.6 && Math.abs(p.y - leg.pin.y) < 0.6) continue;
-      if (pointOnSeg(p.x, p.y, s, 0.6)) return true;
-    }
-  }
-  return false;
-}
-// Route a label stub from the pin to the label anchor. Straight first, then
-// orthogonal L/Z detours around neighbouring symbols.
-function routeStub(pin, anchor, leg, b) {
-  const side = pinSideOf(leg.component, leg.geomPin);
-  const dir = side === 'left' ? [-1, 0] : side === 'right' ? [1, 0] : side === 'top' ? [0, 1] : [0, -1];
-  const candidates = [];
-  const push = (pts) => {
-    const segs = planSegments(leg.net, pts);
-    if (!segs) return;
-    if (stubHits(segs, leg, b)) return;
-    const len = segs.reduce((a, s) => a + Math.abs(s.x2 - s.x1) + Math.abs(s.y2 - s.y1), 0);
-    candidates.push({ pts, segs, len });
-  };
-  push([pin, anchor]);
-  for (const esc of [ESCAPE, 20, 30, 40]) {
-    const e = { x: pin.x + dir[0] * esc, y: pin.y + dir[1] * esc };
-    for (const off of [0, 20, -20, 40, -40, 60, -60, 80, -80, 100, -100]) {
-      push([pin, e, { x: e.x, y: pin.y + off }, { x: anchor.x, y: pin.y + off }, anchor]);
-      push([pin, e, { x: pin.x + dir[0] * (esc + 30), y: e.y }, { x: pin.x + dir[0] * (esc + 30), y: anchor.y }, anchor]);
-    }
-  }
-  candidates.sort((a, c) => a.len - c.len);
-  return candidates[0] || null;
-}
-
-// Dense pins fan out sideways into label columns: every label sits on its own
-// pin's axis, so text never stacks and stubs are single straight segments.
-// Labels sit on their pins (like the reference sheet). Adjacent pins are 10
-// units apart and the label font is 9, so rows never stack. If a symbol has a
-// denser pitch, the label is nudged outward with a short straight stub.
-function planLabels(b) {
+const FLAG_BOX = 22;
+for (const b of activeBlocks) {
   b.labels = [];
-  const groups = new Map();
+  const placedBoxes = [];
+  const flags = [];
+  const wireSegs = [];
+  const stubSegs = [];
+  for (const w of b.wirePaths) {
+    for (let i = 0; i + 1 < w.pts.length; i++) wireSegs.push({ x1: w.pts[i].x, y1: w.pts[i].y, x2: w.pts[i + 1].x, y2: w.pts[i + 1].y });
+  }
+  const bodies = b.components.map((c) => ({ box: { minX: c.bx - 3, maxX: c.bx + c.w + 3, minY: c.by - 3, maxY: c.by + c.h + 3 }, inst: c }));
+  const pinPoints = [];
+  for (const c of b.components) for (const gp of (c.geom && c.geom.pins) || []) pinPoints.push(pinPos(c, gp));
+  const segHitsBox = (s, box, pad) => {
+    const p = pad == null ? 2 : pad;
+    const x0 = Math.min(s.x1, s.x2), x1 = Math.max(s.x1, s.x2);
+    const y0 = Math.min(s.y1, s.y2), y1 = Math.max(s.y1, s.y2);
+    return !(x1 < box.minX - p || x0 > box.maxX + p || y1 < box.minY - p || y0 > box.maxY + p);
+  };
+  b.labelLegs.sort((x, y) => {
+    const sx = pinSideOf(x.component, x.geomPin), sy = pinSideOf(y.component, y.geomPin);
+    const px = pinPos(x.component, x.geomPin), py = pinPos(y.component, y.geomPin);
+    return String(sx).localeCompare(String(sy)) || py.y - px.y || px.x - py.x;
+  });
   for (const leg of b.labelLegs) {
     const c = leg.component;
-    const gp = leg.geomPin;
-    const side = pinSideOf(c, gp);
-    if (!groups.has(side)) groups.set(side, []);
-    groups.get(side).push({ leg, pin: pinPagePos(c, gp), side });
-  }
-  const placedBoxes = [];
-  const rotationOf = (side) => side === 'left' ? 180 : side === 'right' ? 0 : side === 'top' ? 90 : 270;
-  const order = ['left', 'right', 'top', 'bottom'];
-  for (const side of order) {
-    const items = (groups.get(side) || []).sort((a, b2) => {
-      return side === 'left' || side === 'right' ? a.pin.y - b2.pin.y : a.pin.x - b2.pin.x;
-    });
-    for (const item of items) {
-      const rotation = rotationOf(side);
-      const dir = side === 'left' ? [-1, 0] : side === 'right' ? [1, 0] : side === 'top' ? [0, 1] : [0, -1];
-      let placed = null;
-      const tryAt = (dist, lateral) => {
-        const anchor = {
-          x: item.pin.x + dir[0] * dist + (dir[1] !== 0 ? lateral : 0),
-          y: item.pin.y + dir[1] * dist + (dir[0] !== 0 ? lateral : 0),
-        };
-        const box = labelBox(anchor.x, anchor.y, item.leg.net, rotation);
-        if (!boxInsidePage(box)) return false;
-        if (placedBoxes.some((pb) => boxOverlapBox(box, pb, 0))) return false;
-        if (b.ctx.comps.some(({ box: cb }) => boxOverlapBox(box, cb, 0))) return false;
+    const side = pinSideOf(c, leg.geomPin);
+    const pin = pinPos(c, leg.geomPin);
+    const rot = side === 'left' ? 180 : side === 'top' ? 90 : side === 'bottom' ? 270 : 0;
+    const dirX = side === 'left' ? -1 : side === 'right' ? 1 : 0;
+    const dirY = side === 'top' ? 1 : side === 'bottom' ? -1 : 0;
+    let placed = null;
+    for (const dist of [0, 10, 20, 30, 40, 60, 80, 100, 120]) {
+      for (const lat of [0, 10, -10, 20, -20, 30, -30]) {
+        if (lat !== 0 && dist < 20) continue;
+        const corner = { x: pin.x + dirX * dist, y: pin.y + dirY * dist };
+        const anchor = { x: corner.x + (dirY !== 0 ? lat : 0), y: corner.y + (dirX !== 0 ? lat : 0) };
+        const box = labelBox(anchor.x, anchor.y, leg.net, rot);
+        if (placedBoxes.some((pb) => boxesOverlap(box, pb, 1))) continue;
+        if (bodies.some((e) => e.inst !== c && boxesOverlap(box, e.box, 0))) continue;
+        if (flags.some((f) => boxesOverlap(box, f, 1))) continue;
+        if (wireSegs.some((sg) => segHitsBox(sg, box, 2))) continue;
+        const ownPin = { x: pin.x, y: pin.y };
+        let hitsPin = false;
+        for (const pp of pinPoints) {
+          if (Math.abs(pp.x - ownPin.x) < 0.5 && Math.abs(pp.y - ownPin.y) < 0.5) continue;
+          if (pp.x > box.minX - 1 && pp.x < box.maxX + 1 && pp.y > box.minY - 1 && pp.y < box.maxY + 1) { hitsPin = true; break; }
+        }
+        if (hitsPin) continue;
         let stub = null;
         if (dist > 0) {
-          const segs = planSegments(item.leg.net, [item.pin, anchor]);
-          if (!segs) return false;
-          if (stubHits(segs, item.leg, b)) return false;
-          stub = { pts: [item.pin, anchor], segs };
+          const pts = lat === 0 ? [pin, anchor] : [pin, corner, anchor];
+          let bad = false;
+          for (let k = 0; k + 1 < pts.length; k++) {
+            const seg = { minX: Math.min(pts[k].x, pts[k + 1].x), maxX: Math.max(pts[k].x, pts[k + 1].x), minY: Math.min(pts[k].y, pts[k + 1].y), maxY: Math.max(pts[k].y, pts[k + 1].y) };
+            if (bodies.some((e) => e.inst !== c && boxesOverlap(seg, e.box, 2))) { bad = true; break; }
+            for (const pp of pinPoints) {
+              if (Math.abs(pp.x - ownPin.x) < 0.5 && Math.abs(pp.y - ownPin.y) < 0.5) continue;
+              const onSeg = pp.x >= seg.minX - 1 && pp.x <= seg.maxX + 1 && pp.y >= seg.minY - 1 && pp.y <= seg.maxY + 1 && (seg.maxX - seg.minX < 1 || seg.maxY - seg.minY < 1);
+              if (onSeg) { bad = true; break; }
+            }
+            if (bad) break;
+            if (wireSegs.some((o) => boxesOverlap(seg, { minX: Math.min(o.x1, o.x2), maxX: Math.max(o.x1, o.x2), minY: Math.min(o.y1, o.y2), maxY: Math.max(o.y1, o.y2) }, 2))) { bad = true; break; }
+          }
+          if (bad) continue;
+          stub = pts;
         }
-        placed = { ...item, anchor, rotation, box, stub };
-        return true;
-      };
-      // 0 = directly on the pin; then nudge outward / stagger to find a free slot.
-      for (const dist of [0, 10, 20, 30]) {
-        for (const lateral of [0, 6, -6, 12, -12]) {
-          if (tryAt(dist, lateral)) break;
-        }
-        if (placed) break;
+        placed = { leg, anchor, rotation: rot, box, dist, lat, stub };
+        break;
       }
-      if (!placed) {
-        const anchor = { x: item.pin.x, y: item.pin.y };
-        const box = labelBox(anchor.x, anchor.y, item.leg.net, rotation);
-        placed = { ...item, anchor, rotation, box, stub: null, overlap: true };
-      }
-      placedBoxes.push(placed.box);
-      if (placed.stub) b.ctx.segs.push(...placed.stub.segs);
-      b.labels.push(placed);
+      if (placed) break;
+    }
+    if (!placed) {
+      const anchor = { x: pin.x, y: pin.y };
+      const box = labelBox(anchor.x, anchor.y, leg.net, rot);
+      placed = { leg, anchor, rotation: rot, box, dist: 0, lat: 0, stub: null, overlap: true };
+      connectivityPlan.labelConflicts.push({ net: leg.net, block: b.key, ref: c.designator, pin: leg.geomPin.pinNumber, reason: 'no collision-free label slot' });
+    }
+    placedBoxes.push(placed.box);
+    if (placed.stub) {
+      for (let k = 0; k + 1 < placed.stub.length; k++) stubSegs.push({ x1: placed.stub[k].x, y1: placed.stub[k].y, x2: placed.stub[k + 1].x, y2: placed.stub[k + 1].y });
+    }
+    b.labels.push(placed);
+  }
+  b.stubSegs = stubSegs;
+  b.laneBoxes = placedBoxes;
+}
+
+// ---------------------------------------------------------------------------
+// 17. Page layout: rows of frames with a single uniform gutter.  Frames tile
+//     the whole drawing area, so each page reads as one large drawing.
+// ---------------------------------------------------------------------------
+for (const b of activeBlocks) {
+  const boxes = [];
+  for (const c of b.components) boxes.push(bodyBox(c));
+  for (const l of b.labels) boxes.push(l.box);
+  for (const w of b.wirePaths) for (const p of w.pts) boxes.push({ minX: p.x - 1, maxX: p.x + 1, minY: p.y - 1, maxY: p.y + 1 });
+  for (const sg of (b.stubSegs || [])) boxes.push({ minX: Math.min(sg.x1, sg.x2) - 1, maxX: Math.max(sg.x1, sg.x2) + 1, minY: Math.min(sg.y1, sg.y2) - 1, maxY: Math.max(sg.y1, sg.y2) + 1 });
+  for (const [name, legs] of netLegs) {
+    if (!isPowerNet(name) && !isGroundNet(name)) continue;
+    for (const leg of legs) {
+      if (leg.component.block !== b.key) continue;
+      const p = pinPos(leg.component, leg.geomPin);
+      boxes.push({ minX: p.x - FLAG_BOX / 2, maxX: p.x + FLAG_BOX / 2, minY: p.y - FLAG_BOX / 2, maxY: p.y + FLAG_BOX / 2 });
     }
   }
-  let minX = b.content.minX, maxX = b.content.maxX, minY = b.content.minY, maxY = b.content.maxY;
-  for (const l of b.labels) {
-    minX = Math.min(minX, l.box.minX - 6);
-    maxX = Math.max(maxX, l.box.maxX + 6);
-    minY = Math.min(minY, l.box.minY - 6);
-    maxY = Math.max(maxY, l.box.maxY + 6);
-  }
-  for (const s of b.ctx.segs) {
-    minX = Math.min(minX, s.x1, s.x2);
-    maxX = Math.max(maxX, s.x1, s.x2);
-    minY = Math.min(minY, s.y1, s.y2);
-    maxY = Math.max(maxY, s.y1, s.y2);
-  }
-  b.bounds = { minX, maxX, minY, maxY };
-  b.width = Math.ceil((maxX - minX + 2 * BLOCK_PAD) / GRID) * GRID;
-  b.height = Math.ceil((maxY - minY + 2 * BLOCK_PAD + BLOCK_TITLE_H) / GRID) * GRID;
-  b.width = Math.min(b.width, AREA_R - AREA_L);
-  b.height = Math.min(b.height, AREA_B - AREA_T);
+  b.content = unionBoxes(boxes);
+  b.cw = Math.ceil(boxW(b.content) + 2 * 12);
+  b.ch = Math.ceil(boxH(b.content) + 2 * 12) + 26;
 }
-for (const b of activeBlocks) planLabels(b);
+const AREA = { x0: 30, y0: 190, x1: PAGE_W - 30, y1: PAGE_H - 30 };
+const AREA_W = AREA.x1 - AREA.x0;
+const AREA_H = AREA.y1 - AREA.y0;
+const GUTTER = 26;
+const orderIndex = (k) => { const i = BLOCK_ORDER.indexOf(k); return i < 0 ? 99 : i; };
+const ordered = activeBlocks.slice().sort((a, b) => orderIndex(a.key) - orderIndex(b.key));
+function buildRows(list, limit) {
+  const out = [];
+  for (const b of list) {
+    const row = out[out.length - 1];
+    if (row && row.w + GUTTER + b.cw > limit) out.push({ blocks: [b], w: b.cw, h: b.ch });
+    else if (row) { row.blocks.push(b); row.w += GUTTER + b.cw; row.h = Math.max(row.h, b.ch); }
+    else out.push({ blocks: [b], w: b.cw, h: b.ch });
+  }
+  return out;
+}
+function pageHeight(rowsInPage) {
+  let h = 0;
+  for (const r of rowsInPage) h += r.h + GUTTER;
+  return h - GUTTER;
+}
+function greedyPages(rowList) {
+  const pages = [];
+  let cur = [];
+  for (const r of rowList) {
+    if (cur.length && pageHeight([...cur, r]) > AREA_H) { pages.push(cur); cur = [r]; }
+    else cur.push(r);
+  }
+  if (cur.length) pages.push(cur);
+  return pages;
+}
+const totalArea = ordered.reduce((a, b) => a + b.cw * b.ch, 0);
+const pagesEstimate = Math.max(1, Math.ceil(totalArea / (AREA_W * AREA_H * 0.55)));
+const targetRows = Math.min(ordered.length, pagesEstimate * 2);
+let pageRows = null;
+if (targetRows >= 2 && targetRows % 2 === 0) {
+  for (let frac = 1.0; frac >= 0.4; frac -= 0.03) {
+    const rowList = buildRows(ordered, AREA_W * frac);
+    if (rowList.length !== targetRows) continue;
+    const pagesTest = [];
+    for (let i = 0; i < rowList.length; i += 2) pagesTest.push(rowList.slice(i, i + 2));
+    if (pagesTest.every((pg) => pageHeight(pg) <= AREA_H)) { pageRows = pagesTest; break; }
+  }
+}
+if (!pageRows) pageRows = greedyPages(buildRows(ordered, AREA_W));
+const pageLayouts = pageRows.map((pr) => {
+  const sumH = pr.reduce((a, r) => a + r.h, 0);
+  const availH = AREA_H - (pr.length - 1) * GUTTER;
+  const scale = sumH > 0 ? availH / sumH : 1;
+  const heights = pr.map((r) => Math.floor((r.h * scale) / GRID) * GRID);
+  const usedH = heights.reduce((a, v) => a + v, 0) + (pr.length - 1) * GUTTER;
+  heights[heights.length - 1] += AREA_H - usedH;
+  const frames = [];
+  let top = AREA.y1;
+  for (let ri = 0; ri < pr.length; ri++) {
+    const r = pr[ri];
+    const h = heights[ri];
+    const rowTop = top;
+    top -= h + GUTTER;
+    const sumW = r.blocks.reduce((a, b) => a + b.cw, 0);
+    const availW = AREA_W - (r.blocks.length - 1) * GUTTER;
+    const wscale = sumW > 0 ? availW / sumW : 1;
+    const widths = r.blocks.map((b) => Math.max(b.cw, Math.floor((b.cw * wscale) / GRID) * GRID));
+    const usedW = widths.reduce((a, v) => a + v, 0) + (r.blocks.length - 1) * GUTTER;
+    widths[widths.length - 1] += AREA_W - usedW;
+    let left = AREA.x0;
+    for (let bi = 0; bi < r.blocks.length; bi++) {
+      frames.push({
+        block: r.blocks[bi],
+        minX: left, maxX: left + widths[bi],
+        minY: rowTop - h, maxY: rowTop,
+        width: widths[bi], height: h,
+      });
+      left += widths[bi] + GUTTER;
+    }
+  }
+  return { rows: pr, frames };
+});
+const usedPages = pageLayouts;
+
+if (meta.layout_only) {
+  return {
+    ok: true,
+    layoutOnly: true,
+    blocks: activeBlocks.map((b) => ({
+      key: b.key, cw: b.cw, ch: b.ch, content: b.content,
+      comps: b.components.map((c) => ({ ref: c.designator, bx: c.bx, by: c.by, w: c.w, h: c.h, bb: c.bb, laneL: c.laneL, laneR: c.laneR, laneT: c.laneT, laneB: c.laneB, eb: c.eb, rot: c.rot, pin0: (c.geom && c.geom.pins && c.geom.pins[0]) || null, ppos: (c.geom && c.geom.pins && c.geom.pins[0]) ? pinPos(c, c.geom.pins[0]) : null })),
+      labels: b.labels.map((l) => ({ net: l.leg.net, anchor: l.anchor, box: l.box, rot: l.rotation, dist: l.dist })),
+      wires: b.wirePaths.map((w) => ({ net: w.net, pts: w.pts })),
+    })),
+    pages: pageLayouts.map((p) => p.frames.map((f) => ({ key: f.block.key, minX: f.minX, minY: f.minY, width: f.width, height: f.height }))),
+    direct: connectivityPlan.directNets.length, failedRoutes: connectivityPlan.failedRoutes, labels: activeBlocks.map((b) => b.labels.length),
+    log,
+  };
+}
 
 // ---------------------------------------------------------------------------
-// 14. Shelf packing blocks into A4 pages
-// ---------------------------------------------------------------------------
-const packOrder = activeBlocks.slice().sort((a, b) => b.height - a.height || b.width - a.width || BLOCK_ORDER.indexOf(a.key) - BLOCK_ORDER.indexOf(b.key));
-const pages = [];
-let page = null;
-function newPage() {
-  page = { blocks: [], x: AREA_L, y: AREA_T, rowH: 0 };
-  pages.push(page);
-}
-newPage();
-for (const b of packOrder) {
-  if (b.width > AREA_R - AREA_L) throw new Error('block too wide: ' + b.key);
-  if (page.blocks.length && page.x + b.width > AREA_R) {
-    page.y += page.rowH + BLOCK_GAP;
-    page.x = AREA_L;
-    page.rowH = 0;
-  }
-  if (page.blocks.length && page.y + b.height > AREA_B) newPage();
-  b.pageIndex = pages.length - 1;
-  b.left = Math.round(page.x / GRID) * GRID;
-  b.top = Math.round(page.y / GRID) * GRID;
-  page.blocks.push(b);
-  page.x = b.left + b.width + BLOCK_GAP;
-  page.rowH = Math.max(page.rowH, b.height);
-}
-const usedPages = pages.filter((p) => p.blocks.length);
-// shift planned coordinates from block-provisional space into final page space
-for (const b of activeBlocks) {
-  b.ox = b.left + BLOCK_PAD - (b.bounds.minX);
-  b.oy = PAGE_H - b.top - (b.bounds.maxY + BLOCK_PAD + BLOCK_TITLE_H);
-  // Keep every net object on the schematic grid: the block shift must be a
-  // grid multiple or every pin/wire/label inherits the fractional offset.
-  b.ox = Math.round(b.ox / GRID) * GRID;
-  b.oy = Math.round(b.oy / GRID) * GRID;
-}
-
-// ---------------------------------------------------------------------------
-// 15. Create schematic + pages, title block, frames, place components
+// 18. Create the schematic, pages, title blocks and block frames
 // ---------------------------------------------------------------------------
 const schUuid = await eda.dmt_Schematic.createSchematic();
 if (!schUuid) throw new Error('no schematic');
 await eda.dmt_Project.waitForReady(schUuid, 120000);
 let schInfo = await eda.dmt_Schematic.getSchematicInfo(schUuid);
 if (!schInfo || !schInfo.page || !schInfo.page.length) throw new Error('schematic has no page');
-try { await eda.dmt_Schematic.modifySchematicName(schUuid, 'BoardBlocks'); } catch (e) { note('schematic rename failed: ' + e); }
+try { await eda.dmt_Schematic.modifySchematicName(schUuid, safeAscii(meta.title, 'BoardBlocks')); } catch (e) { note('schematic rename failed: ' + e); }
 const pageUuidList = [schInfo.page[0].uuid];
 for (let i = 1; i < usedPages.length; i++) {
   const u = await eda.dmt_Schematic.createSchematicPage(schUuid);
@@ -1464,116 +1604,164 @@ for (let i = 1; i < usedPages.length; i++) {
   pageUuidList.push(u);
 }
 await eda.dmt_Project.waitForReady(schUuid, 120000);
-
-const pageName = (idx) => 'P' + (idx + 1) + '_' + usedPages[idx].blocks.map((b) => b.key).slice(0, 3).join('_');
+schInfo = await eda.dmt_Schematic.getSchematicInfo(schUuid);
+// Rename late (after the pages exist) and verify: the title block reads the
+// schematic / board names from the document tree.
+const schTitle = safeAscii(meta.title, 'BoardBlocks');
+for (let attempt = 0; attempt < 2; attempt++) {
+  try { await eda.dmt_Schematic.modifySchematicName(schUuid, schTitle); } catch (e) { note('schematic rename failed: ' + e); }
+  try { await eda.dmt_Board.modifyBoardName(boardUuid, String(meta.board_name || 'MAIN BOARD')); } catch (e) { note('board rename failed: ' + e); }
+  const check = await eda.dmt_Schematic.getSchematicInfo(schUuid);
+  if (check && check.name === schTitle) break;
+  await new Promise((r) => eda.sys_Timer.setTimeoutTimer('rn' + attempt + '-' + Date.now(), 400, r));
+}
+note('schematic name is now: ' + String((await eda.dmt_Schematic.getSchematicInfo(schUuid) || {}).name));
+const pageNameOf = (pi) => {
+  const keys = usedPages[pi].frames.flat().map((f) => f.block.key);
+  // keep the page name inside the title block cell (it is also the export suffix)
+  const short = keys.slice(0, 2).join('-');
+  const base = ('P' + (pi + 1) + '-' + short).replace(/[^A-Za-z0-9_-]+/g, '-');
+  return base.length > 20 ? base.slice(0, 20) : base;
+};
+const pageNames = usedPages.map((_, i) => pageNameOf(i));
 const pageResults = [];
 const titleBlocks = [];
+const infoPanels = [];
+const frameRects = [];
+const totalPages = usedPages.length;
 
 for (let pi = 0; pi < usedPages.length; pi++) {
-  const pg = usedPages[pi];
+  const lay = usedPages[pi];
   const uuid = pageUuidList[pi];
-  const name = pageName(pi);
-  pg.name = name;
-  pg.uuid = uuid;
+  const name = pageNames[pi];
   const tab = await eda.dmt_EditorControl.openDocument(uuid);
   if (!tab || !(await eda.dmt_EditorControl.waitForDocumentReady(tab))) throw new Error('page not ready: ' + name);
   await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 90000 });
   try { await eda.dmt_Schematic.modifySchematicPageName(uuid, name); } catch (e) { note('page rename failed: ' + e); }
-  const title = safeAscii(meta.title, 'BoardBlocks');
-  const board = safeAscii(meta.board_name, 'MAIN');
-  const version = safeAscii(meta.version, 'V1.0');
+  if (pi === 0) {
+    // The document tree must be open before the schematic / board names stick.
+    try { await eda.dmt_Schematic.modifySchematicName(schUuid, schTitle); } catch (e) { note('schematic rename failed: ' + e); }
+    try { await eda.dmt_Board.modifyBoardName(boardUuid, String(meta.board_name || 'MAIN BOARD')); } catch (e) { note('board rename failed: ' + e); }
+    const chk = await eda.dmt_Schematic.getCurrentSchematicInfo();
+    note('schematic name after open: ' + String((chk || {}).name));
+  }
+
+  const title = String(meta.title || 'BoardBlocks');
+  const board = String(meta.board_name || 'MAIN BOARD');
+  const version = String(meta.version || 'V1.0');
   const versionShort = 'V' + version.replace(/^v/i, '').split('-')[0].split('.').slice(0, 2).join('.');
   const tb = {};
   try {
-    const pi2 = await eda.dmt_Schematic.getSchematicPageInfo(uuid);
-    const keys = Object.keys((pi2 && pi2.titleBlockData) || {});
+    const pinfo = await eda.dmt_Schematic.getSchematicPageInfo(uuid);
+    const keys = Object.keys((pinfo && pinfo.titleBlockData) || {});
     const put = (key, value, showTitle, showValue) => { if (keys.includes(key)) tb[key] = { showTitle: !!showTitle, showValue: !!showValue, value }; };
     put('Company', 'BoardBlocks', false, true);
-    put('Description', String(meta.description || '').slice(0, 80), false, true);
     put('Version', versionShort, true, true);
-    put('Part Number', safeAscii(meta.project_id, ''), false, true);
+    put('Part Number', String(meta.project_id || ''), false, true);
     put('Name', title, false, true);
-    put('@Project Name', title, false, true);
-    put('@Schematic Name', board, false, true);
+    put('Description', String(meta.description || '').slice(0, 40), false, true);
     put('@Board Name', board, false, true);
     put('@Page Name', name, false, true);
-    put('@Page No', pi + 1, false, true);
-    put('@Page Count', usedPages.length, false, true);
-    put('@Update Date', new Date().toISOString().slice(0, 10), false, false);
-    if (Object.keys(tb).length) {
-      await eda.dmt_Schematic.modifySchematicPageTitleBlock(true, tb);
-    }
-    titleBlocks.push({ page: name, title, board, version, page_no: pi + 1, page_count: usedPages.length, keys });
+    put('Drawed', 'BoardBlocks', false, true);
+    if (Object.keys(tb).length) await eda.dmt_Schematic.modifySchematicPageTitleBlock(true, tb);
+    titleBlocks.push({ page: name, title, board, version: versionShort, page_no: pi + 1, page_count: totalPages, keys });
   } catch (e) {
     note('title block failed: ' + name + ' :: ' + e);
-    titleBlocks.push({ page: name, title, board, version, page_no: pi + 1, page_count: usedPages.length, error: String(e) });
+    titleBlocks.push({ page: name, title, board, version: versionShort, page_no: pi + 1, page_count: totalPages, error: String(e) });
   }
 
-  for (const b of pg.blocks) {
+  const frames = lay.frames.flat();
+  for (const f of frames) {
     try {
-      await eda.sch_PrimitiveRectangle.create(b.left, PAGE_H - b.top, b.width, b.height, 0, 0, '#1F3864', 'none', 2, 0, 'None');
-      await eda.sch_PrimitiveText.create(b.left + BLOCK_PAD, PAGE_H - b.top - 10, b.title, 0, '#1F3864', 'Arial', 18, true, false, false, 1);
-    } catch (e) { note('frame failed: ' + b.key + ' :: ' + e); }
+      const rect = await eda.sch_PrimitiveRectangle.create(f.minX, f.maxY, f.width, f.height, 0, 0, '#1F3864', 'none', 2, 0, 'None');
+      const titleText = await eda.sch_PrimitiveText.create(f.minX + 10, f.maxY - 8, f.block.title, 0, '#1F3864', 'Arial', 18, true, false, false, 1);
+      frameRects.push({ page: name, key: f.block.key, rectId: rect && rect.getState_PrimitiveId ? rect.getState_PrimitiveId() : null, titleId: titleText && titleText.getState_PrimitiveId ? titleText.getState_PrimitiveId() : null, left: f.minX, top: f.maxY, width: f.width, height: f.height });
+    } catch (e) { note('frame failed: ' + f.block.key + ' :: ' + e); }
   }
+  // Page info panel in the free area left of the title block.
+  try {
+    const lines = [
+      'BoardBlocks / ' + title,
+      'Schematic: ' + (meta.title || ''),
+      'Board: ' + board + '   Version: ' + versionShort,
+      'Blocks: ' + frames.map((f) => f.block.key).join(', '),
+      'Components (placed/units): ' + frames.reduce((a, f) => a + f.block.components.length, 0) + '   Nets: ' + netPins.size,
+      'Page ' + (pi + 1) + ' / ' + totalPages + '   Generated by BoardBlocks (lceda-pro)',
+    ];
+    let y = AREA.y0 - 14;
+    for (const line of lines) {
+      await eda.sch_PrimitiveText.create(AREA.x0 + 6, y, String(line), 0, '#606060', 'Arial', 11, false, false, false, 3);
+      y -= 16;
+    }
+    infoPanels.push({ page: name, lines });
+  } catch (e) { note('info panel failed: ' + name + ' :: ' + e); }
 
-  for (const b of pg.blocks) {
-    for (const c of b.components) {
-      const anchorX = c.anchorX + b.ox;
-      const anchorY = c.anchorY + b.oy;
-      c.finalAnchorX = anchorX; c.finalAnchorY = anchorY;
-      c.page = pi; c.pageUuid = uuid; c.blockKey = b.key;
+  // Content offsets: centre the block content inside its frame, grid aligned.
+  for (const f of frames) {
+    const b = f.block;
+    b.ox = Math.round((f.minX + (f.width - boxW(b.content)) / 2 - b.content.minX) / GRID) * GRID;
+    b.oy = Math.round((f.minY + (f.height - 26 - boxH(b.content)) / 2 - b.content.minY) / GRID) * GRID;
+    f.ox = b.ox; f.oy = b.oy;
+  }
+  pageResults.push({ index: pi, name, uuid, layout: lay, frames, components: frames.flatMap((f) => f.block.components), title_block: titleBlocks[pi], info: infoPanels[pi] });
+}
+
+// Place every instance.  The planned pin positions are verified afterwards.
+const placedInstances = [];
+for (const pr of pageResults) {
+  await eda.dmt_EditorControl.openDocument(pr.uuid);
+  await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 90000 });
+  for (const f of pr.frames) {
+    for (const c of f.block.components) {
+      c.page = pr.index; c.pageUuid = pr.uuid; c.blockKey = f.block.key;
+      c.ox = f.ox; c.oy = f.oy;
+      c.finalX = c.bx + f.ox;
+      c.finalY = c.by + f.oy;
+      const anchorX = c.finalX - c.bb.minX;
+      const anchorY = c.finalY - c.bb.minY;
+      c.anchorX = anchorX; c.anchorY = anchorY;
       try {
         const comp = await eda.sch_PrimitiveComponent.create(c.match, anchorX, anchorY, undefined, c.rot, false, true, true);
         c.primitiveId = comp.getState_PrimitiveId();
         try {
-          const props = { designator: c.ref, name: c.mpn || c.libName };
+          const props = { designator: c.designator };
           if (c.supplierId) props.supplierId = c.supplierId;
           await eda.sch_PrimitiveComponent.modify(c.primitiveId, props);
-        } catch (e) { note('annotate failed: ' + c.ref + ' :: ' + e); }
+        } catch (e) { note('annotate failed: ' + c.designator + ' :: ' + e); }
         const refreshed = await eda.sch_PrimitiveComponent.get(c.primitiveId);
-        c.actualDesignator = refreshed ? refreshed.getState_Designator() : c.ref;
+        c.actualDesignator = refreshed ? refreshed.getState_Designator() : c.designator;
         const pins = await eda.sch_PrimitiveComponent.getAllPinsByPrimitiveId(c.primitiveId);
         c.pins = (pins || []).map((p) => ({ number: String(p.pinNumber || ''), name: String(p.pinName || ''), x: Number(p.x), y: Number(p.y) }));
         try { c.bbox = await eda.sch_Primitive.getPrimitivesBBox([c.primitiveId]); } catch (e) { c.bbox = null; }
+        placedInstances.push(c);
       } catch (e) {
-        note('placement failed: ' + c.ref + ' :: ' + e);
-        missing.push({ ref: c.ref, mpn: c.mpn, category: c.category, package: c.package, kind: c.kind, reason: 'placement failed: ' + e, candidates: [] });
+        note('placement failed: ' + c.designator + ' :: ' + e);
+        missing.push({ ref: c.ref, designator: c.designator, mpn: c.mpn, category: c.category, package: c.package, kind: c.kind, reason: 'placement failed: ' + e, candidates: [] });
         c.failed = true;
       }
     }
   }
-  pageResults.push({ index: pi, name, uuid, blocks: pg.blocks, components: pg.blocks.flatMap((b) => b.components).filter((c) => !c.failed) });
 }
 await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 90000 }).catch(() => null);
 
-// Actual pins may differ from the geometric prediction; keep a map so wires
-// always terminate on the real pin position.
+// Verify planned == real pin positions (wire endpoints must land on pins).
 const actualPin = new Map();
-for (const pr of pageResults) for (const c of pr.components) for (const p of (c.pins || [])) actualPin.set(c.ref + '|' + p.number, { x: p.x, y: p.y });
-function actualPoint(ref, geomPin, fallback) {
-  const p = actualPin.get(ref + '|' + String(geomPin.pinNumber || ''));
-  return p || fallback;
-}
-// Planned pin coordinates must equal the real pin coordinates, otherwise a
-// wire would terminate next to the pin instead of on it.
+for (const c of placedInstances) for (const p of (c.pins || [])) actualPin.set(c.designator + '|' + p.number, { x: p.x, y: p.y });
 const pinMismatch = [];
-for (const pr of pageResults) {
-  for (const b of pr.blocks) {
-    for (const c of b.components) {
-      for (const gp of (c.geom && c.geom.pins) || []) {
-        const planned = pinPagePos(c, gp);
-        const real = actualPin.get(c.ref + '|' + String(gp.pinNumber || ''));
-        if (!real) continue;
-        const dx = (planned.x + b.ox) - real.x;
-        const dy = (planned.y + b.oy) - real.y;
-        if (Math.abs(dx) > 0.6 || Math.abs(dy) > 0.6) pinMismatch.push({ ref: c.ref, pin: gp.pinNumber, dx: r1(dx), dy: r1(dy) });
-      }
-    }
+for (const c of placedInstances) {
+  for (const gp of (c.geom && c.geom.pins) || []) {
+    const real = actualPin.get(c.designator + '|' + String(gp.pinNumber || ''));
+    if (!real) continue;
+    const planned = pinPos(c, gp);
+    const dx = (planned.x + c.ox) - real.x;
+    const dy = (planned.y + c.oy) - real.y;
+    if (Math.abs(dx) > 0.6 || Math.abs(dy) > 0.6) pinMismatch.push({ ref: c.designator, pin: gp.pinNumber, dx: r1(dx), dy: r1(dy) });
   }
 }
+const pinOf = (ref, pinNumber) => actualPin.get(ref + '|' + String(pinNumber)) || null;
 
 // ---------------------------------------------------------------------------
-// 16. Create local wires, labels, power flags
+// 19. Wires, net labels, power flags and no-connect flags
 // ---------------------------------------------------------------------------
 let activePageIndex = -1;
 async function ensurePage(pageIndex) {
@@ -1585,176 +1773,305 @@ async function ensurePage(pageIndex) {
   await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 90000 });
   activePageIndex = pageIndex;
 }
-async function createWireSafe(pageIndex, net, pts) {
+async function createWireSafe(pageIndex, net, flat) {
   await ensurePage(pageIndex);
-  if (pts.length < 4) return null;
+  if (flat.length < 4) return null;
   let lastErr = null;
   for (let k = 0; k < 3; k++) {
-    try { return await eda.sch_PrimitiveWire.create(pts, net); }
-    catch (e) {
+    try { return await eda.sch_PrimitiveWire.create(flat, net); } catch (e) {
       lastErr = e;
-      await new Promise((r) => eda.sys_Timer.setTimeoutTimer('wire_retry_' + k + '_' + Date.now(), 300, r));
+      await new Promise((r) => eda.sys_Timer.setTimeoutTimer('wr' + k + '-' + Date.now(), 300, r));
       await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 }).catch(() => null);
     }
   }
   throw lastErr || new Error('wire failed');
 }
-function polylineToLine(pts) {
-  const segs = [];
-  for (let i = 0; i + 3 < pts.length; i += 2) segs.push([pts[i], pts[i + 1], pts[i + 2], pts[i + 3]]);
-  return segs;
-}
-
 const wires = [];
 const plannedWires = [];
+const namedNets = new Set();
 const ports = [];
 const powerFlags = [];
-const labelConflicts = [];
-const unconnected = [];
-
+const labelConflicts = connectivityPlan.labelConflicts;
+const offGrid = [];
+const singlePiNetNets = [];
+for (const [name, legs] of netLegs) {
+  if (legs.length <= 1) singlePiNetNets.push({ net: name, pins: legs.map((l) => l.ref + '.' + l.geomPin.pinNumber) });
+}
 for (const pr of pageResults) {
-  for (const b of pr.blocks) {
-    await ensurePage(pr.index);
-    for (const wire of b.wirePolylines || []) {
-      const poly = wire.pts || [];
+  await ensurePage(pr.index);
+  for (const f of pr.frames) {
+    const b = f.block;
+    for (const w of b.wirePaths) {
       const flat = [];
-      for (const p of poly) flat.push(p[0] + b.ox, p[1] + b.oy);
+      for (const p of w.pts) flat.push(p.x + f.ox, p.y + f.oy);
       try {
-        const w = await createWireSafe(pr.index, wire.net, flat);
-        plannedWires.push({ net: wire.net, kind: 'local', page: pr.index, pts: poly.slice(), ox: b.ox, oy: b.oy });
-        wires.push({ net: wire.net, page: pr.index, kind: 'local', line: polylineToLine(flat), id: w && w.getState_PrimitiveId() });
-      } catch (e) {
-        note('local wire failed: ' + (wire.net || '') + ' :: ' + e);
-      }
+        const wireNet = namedNets.has(w.net) ? '' : w.net;
+        namedNets.add(w.net);
+        const obj = await createWireSafe(pr.index, wireNet, flat);
+        plannedWires.push({ net: w.net, kind: 'direct', page: pr.index, block: b.key, pts: w.pts.map((p) => [p.x + f.ox, p.y + f.oy]) });
+        wires.push({ net: w.net, page: pr.index, kind: 'direct', id: obj && obj.getState_PrimitiveId ? obj.getState_PrimitiveId() : null, line: flat });
+      } catch (e) { note('direct wire failed: ' + w.net + ' :: ' + e); }
     }
     for (const lab of b.labels) {
-      const anchor = { x: lab.anchor.x + b.ox, y: lab.anchor.y + b.oy };
+      const ax = lab.anchor.x + f.ox, ay = lab.anchor.y + f.oy;
       try {
         if (lab.stub) {
           const flat = [];
-          for (const p of lab.stub.pts) flat.push(p.x + b.ox, p.y + b.oy);
-          const w = await createWireSafe(pr.index, lab.leg.net, flat);
-          plannedWires.push({ net: lab.leg.net, kind: 'label_stub', page: pr.index, pts: lab.stub.pts.map((p) => [p.x, p.y]), ox: b.ox, oy: b.oy });
-          wires.push({ net: lab.leg.net, page: pr.index, kind: 'label_stub', line: polylineToLine(flat), id: w && w.getState_PrimitiveId() });
+          const pts = [];
+          for (const p of lab.stub) { flat.push(p.x + f.ox, p.y + f.oy); pts.push([p.x + f.ox, p.y + f.oy]); }
+          await createWireSafe(pr.index, '', flat);
+          plannedWires.push({ net: lab.leg.net, kind: 'label_stub', page: pr.index, block: b.key, pts });
         }
-        const obj = await eda.sch_PrimitiveAttribute.createNetLabel(anchor.x, anchor.y, lab.leg.net);
-        try {
-          if (obj && obj.getState_PrimitiveId) {
-            await eda.sch_PrimitiveAttribute.modify(obj.getState_PrimitiveId(), { rotation: lab.rotation, fontSize: LABEL_FONT });
-          }
-        } catch (e) { note('label style failed: ' + lab.leg.net + ' :: ' + e); }
-        ports.push({ net: lab.leg.net, page: pr.index, ref: lab.leg.ref, pin: lab.leg.geomPin.pinNumber, x: anchor.x, y: anchor.y, rotation: lab.rotation });
-        if (lab.overlap) labelConflicts.push({ net: lab.leg.net, page: pr.name, ref: lab.leg.ref, pin: lab.leg.geomPin.pinNumber, reason: 'no collision-free label slot' });
-      } catch (e) {
-        note('net label failed: ' + lab.leg.net + ' :: ' + e);
-      }
+        const info = await eda.dmt_Schematic.getCurrentSchematicInfo();
+        const pinfo = await eda.dmt_Schematic.getCurrentSchematicPageInfo();
+        const res = await eda.sch_SourcePrimitiveAttribute.addNetLabel({
+          projectId: info.parentProjectUuid, schematicName: info.name, pageName: pinfo.name,
+          net: lab.leg.net, x: ax, y: ay, rotation: lab.rotation, mirror: false,
+        });
+        if (!res || !res.ok) throw new Error('label rejected: ' + JSON.stringify(res && res.error));
+        ports.push({ net: lab.leg.net, page: pr.index, ref: lab.leg.component.designator, pin: lab.leg.geomPin.pinNumber, x: ax, y: ay, rotation: lab.rotation, id: res.value && res.value.primitiveId });
+      } catch (e) { note('net label failed: ' + lab.leg.net + ' :: ' + e); }
+    }
+  }
+  // Power / ground flags on every power pin.
+  for (const [name, legs] of netLegs) {
+    if (!isPowerNet(name) && !isGroundNet(name)) continue;
+    for (const leg of legs) {
+      if (leg.component.page !== pr.index) continue;
+      const f = pr.frames.find((fr) => fr.block === leg.component.block);
+      const planned = pinPos(leg.component, leg.geomPin);
+      const real = pinOf(leg.component.designator, leg.geomPin.pinNumber) || { x: planned.x + (f ? f.ox : 0), y: planned.y + (f ? f.oy : 0) };
+      try {
+        await ensurePage(pr.index);
+        await eda.sch_PrimitiveComponent.createNetFlag(isGroundNet(name) ? 'Ground' : 'Power', name, real.x, real.y, 0, false);
+        powerFlags.push({ net: name, page: pr.index, x: real.x, y: real.y, ref: leg.component.designator, pin: leg.geomPin.pinNumber });
+      } catch (e) { note('power flag failed: ' + name + ' :: ' + e); }
     }
   }
 }
-
-// Power / ground flags are placed directly on the pin: no stub wire means no
-// overlapping collinear segments with adjacent signal labels.
-for (const [name, legs] of netLegs) {
-  if (!isPowerNet(name) && !isGroundNet(name)) continue;
-  for (const leg of legs) {
-    const pr = pageResults.find((r) => r.components.includes(leg.component));
-    if (!pr) continue;
-    const b = pr.blocks.find((bb) => bb.components.includes(leg.component));
-    const pos = pinPagePos(leg.component, leg.geomPin);
-    const planned = { x: pos.x + (b ? b.ox : 0), y: pos.y + (b ? b.oy : 0) };
-    const real = actualPoint(leg.ref, leg.geomPin, planned);
+// No-connect flags for symbol pins that the design netlist never uses.
+const noConnect = [];
+for (const c of placedInstances) {
+  await ensurePage(c.page);
+  let geomPins = [];
+  try {
+    const info = await eda.dmt_Schematic.getCurrentSchematicInfo();
+    const pinfo = await eda.dmt_Schematic.getCurrentSchematicPageInfo();
+    const res = await eda.sch_SourcePin.getGeometry({ projectId: info.parentProjectUuid, schematicName: info.name, pageName: pinfo.name, primitiveId: c.primitiveId });
+    if (res && res.ok && Array.isArray(res.value)) geomPins = res.value;
+  } catch (e) { note('pin geometry failed: ' + c.designator + ' :: ' + e); }
+  const byNumber = new Map(geomPins.map((p) => [String(p.pinNumber), p]));
+  for (const pin of (c.pins || [])) {
+    const key = c.designator + '|' + pin.number;
+    let used = false;
+    for (const [name, info] of (instNets.get(c.designator) || new Map())) {
+      if (String(info.geomPin.pinNumber) === String(pin.number)) { used = true; break; }
+    }
+    if (used) continue;
+    const gp = byNumber.get(String(pin.number));
+    if (!gp) continue;
     try {
-      await ensurePage(pr.index);
-      await eda.sch_PrimitiveComponent.createNetFlag(isGroundNet(name) ? 'Ground' : 'Power', name, real.x, real.y, 0, false);
-      powerFlags.push({ net: name, page: pr.index, x: real.x, y: real.y, ref: leg.ref, pin: leg.geomPin.pinNumber });
-    } catch (e) { note('power flag failed: ' + name + ' :: ' + e); }
+      const info = await eda.dmt_Schematic.getCurrentSchematicInfo();
+      const pinfo = await eda.dmt_Schematic.getCurrentSchematicPageInfo();
+      const res = await eda.sch_SourcePin.setNoConnect({ projectId: info.parentProjectUuid, schematicName: info.name, pageName: pinfo.name, primitiveId: c.primitiveId, pinId: gp.pinId, noConnect: true });
+      if (res && res.ok) noConnect.push({ ref: c.designator, pin: pin.number, page: c.page });
+    } catch (e) { note('no-connect failed: ' + key + ' :: ' + e); }
   }
 }
+await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 90000 }).catch(() => null);
+
 // ---------------------------------------------------------------------------
-// 17. Validation: readback wires, overlap detection, clipping
+// 20. Validation: frames, clipping, overlaps, grid audit, netlist comparison
 // ---------------------------------------------------------------------------
-function segmentListFromWires(allWires) {
-  const segs = [];
-  for (const w of allWires) {
-    const line = w.getState_Line ? w.getState_Line() : null;
-    if (!line) continue;
-    const net = w.getState_Net();
-    const id = w.getState_PrimitiveId();
-    // EDA returns a list of segments: [[x1,y1,x2,y2], ...]. Be tolerant of a
-    // flat polyline as well, but never pair numbers across segment boundaries.
-    if (Array.isArray(line) && Array.isArray(line[0])) {
-      for (const s of line) {
-        if (!Array.isArray(s) || s.length < 4) continue;
-        for (let i = 0; i + 3 < s.length; i += 4) {
-          const x1 = Number(s[i]), y1 = Number(s[i + 1]), x2 = Number(s[i + 2]), y2 = Number(s[i + 3]);
-          if (![x1, y1, x2, y2].every((v) => Number.isFinite(v))) continue;
-          if (Math.abs(x1 - x2) < EPS && Math.abs(y1 - y2) < EPS) continue;
-          segs.push({ net, x1, y1, x2, y2, id });
-        }
-      }
-    } else {
-      for (let i = 0; i + 3 < line.length; i += 4) {
-        segs.push({ net, x1: line[i], y1: line[i + 1], x2: line[i + 2], y2: line[i + 3], id });
-      }
-    }
-  }
-  return segs;
-}
-const validation = { pages: [], duplicateSegments: [], blockOverlaps: [], clippedComponents: [], componentOverlaps: [], wiresReadback: 0, segmentsReadback: 0 };
+const validation = {
+  blockOverlaps: [], clippedComponents: [], componentOverlaps: [], pinMismatch,
+  duplicateSegments: [], labelConflicts, gridAudit: { offGrid: [] }, frames: [], wiresReadback: 0,
+};
+const frameRectsByPage = new Map();
+for (const pr of pageResults) frameRectsByPage.set(pr.name, pr.frames);
 for (const pr of pageResults) {
-  const tab = await eda.dmt_EditorControl.openDocument(pr.uuid);
-  await eda.dmt_EditorControl.waitForDocumentReady(tab);
-  await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 90000 });
-  let allWires = [];
-  try { allWires = await eda.sch_PrimitiveWire.getAll(); } catch (e) { note('wire readback failed: ' + e); }
-  const segs = segmentListFromWires(allWires || []);
-  validation.wiresReadback += (allWires || []).length;
-  validation.segmentsReadback += segs.length;
-  for (let i = 0; i < segs.length; i++) {
-    for (let j = i + 1; j < segs.length; j++) {
-      if (segs[i].net === segs[j].net) continue;
-      if (segCollinearOverlap(segs[i], segs[j])) {
-        validation.duplicateSegments.push({ page: pr.name, a: segs[i], b: segs[j] });
-      }
-    }
-  }
   const overlaps = [];
-  for (let i = 0; i < pr.blocks.length; i++) {
-    for (let j = i + 1; j < pr.blocks.length; j++) {
-      const A = pr.blocks[i], B = pr.blocks[j];
-      if (A.left < B.left + B.width && A.left + A.width > B.left && A.top < B.top + B.height && A.top + A.height > B.top) {
-        overlaps.push({ a: A.key, b: B.key });
-      }
+  for (let i = 0; i < pr.frames.length; i++) {
+    for (let j = i + 1; j < pr.frames.length; j++) {
+      const A = pr.frames[i], B = pr.frames[j];
+      if (A.minX < B.maxX - 1 && A.maxX > B.minX + 1 && A.minY < B.maxY - 1 && A.maxY > B.minY + 1) overlaps.push({ a: A.block.key, b: B.block.key });
     }
   }
   validation.blockOverlaps.push({ page: pr.name, overlaps });
-  for (const b of pr.blocks) {
-    for (const c of b.components) {
-      if (c.failed || !c.bbox) continue;
-      const inside = c.bbox.minX >= b.left - 2 && c.bbox.maxX <= b.left + b.width + 2 && c.bbox.minY >= PAGE_H - (b.top + b.height) - 2 && c.bbox.maxY <= PAGE_H - b.top + 2;
-      const clipped = c.bbox.minX < 2 || c.bbox.maxX > PAGE_W - 2 || c.bbox.minY < 2 || c.bbox.maxY > PAGE_H - 2;
-      if (!inside || clipped) validation.clippedComponents.push({ ref: c.ref, page: pr.name, block: b.key, bbox: c.bbox, insideBlock: inside, clipped });
+  for (const f of pr.frames) {
+    const inside = [];
+    for (const c of f.block.components) {
+      if (c.failed) continue;
+      const box = c.bbox || bodyBox({ bx: c.finalX, by: c.finalY, w: c.w, h: c.h, bb: c.bb });
+      const inFrame = boxInside(box, { minX: f.minX, maxX: f.maxX, minY: f.minY, maxY: f.maxY }, 2);
+      const inPage = boxInside(box, { minX: 2, maxX: PAGE_W - 2, minY: 2, maxY: PAGE_H - 2 }, 0);
+      inside.push({ ref: c.designator, inside: inFrame, bbox: box });
+      if (!inFrame || !inPage) validation.clippedComponents.push({ ref: c.designator, page: pr.name, block: f.block.key, insideBlock: inFrame, insidePage: inPage, bbox: box, frame: { minX: f.minX, maxX: f.maxX, minY: f.minY, maxY: f.maxY } });
     }
+    validation.frames.push({ page: pr.name, key: f.block.key, left: r1(f.minX), bottom: r1(f.minY), width: r1(f.width), height: r1(f.height), components: inside.length, all_inside: inside.every((i) => i.inside) });
   }
   let compOverlap = null;
   try { compOverlap = await eda.sch_Document.checkComponentOverlaps(); } catch (e) { note('overlap check failed: ' + e); }
   if (compOverlap) validation.componentOverlaps.push({ page: pr.name, ...compOverlap });
+  let allWires = [];
+  try { await eda.dmt_EditorControl.openDocument(pr.uuid); await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 60000 }); allWires = await eda.sch_PrimitiveWire.getAll(); } catch (e) { note('wire readback failed: ' + e); }
+  validation.wiresReadback = (validation.wiresReadback || 0) + (allWires || []).length;
 }
-validation.labelConflicts = labelConflicts;
-validation.pinMismatch = pinMismatch;
+// Planned segment audit: duplicates (same geometry twice) and crossings.
+const allSegs = [];
+for (const w of plannedWires) for (let i = 0; i + 1 < w.pts.length; i++) allSegs.push({ net: w.net, x1: w.pts[i][0], y1: w.pts[i][1], x2: w.pts[i + 1][0], y2: w.pts[i + 1][1], page: w.page });
+const segVert = (s) => Math.abs(s.x1 - s.x2) < 0.01;
+const segCollinearOverlap = (a, b) => {
+  const av = segVert(a), bv = segVert(b);
+  if (av !== bv) return false;
+  if (av) {
+    if (Math.abs(a.x1 - b.x1) > 0.01) return false;
+    return Math.min(Math.max(a.y1, a.y2), Math.max(b.y1, b.y2)) - Math.max(Math.min(a.y1, a.y2), Math.min(b.y1, b.y2)) > 0.5;
+  }
+  if (Math.abs(a.y1 - b.y1) > 0.01) return false;
+  return Math.min(Math.max(a.x1, a.x2), Math.max(b.x1, b.x2)) - Math.max(Math.min(a.x1, a.x2), Math.min(b.x1, b.x2)) > 0.5;
+};
+const segCross = (a, b) => {
+  const av = segVert(a), bv = segVert(b);
+  if (av === bv) return false;
+  const v = av ? a : b, h = av ? b : a;
+  const x = v.x1, y = h.y1;
+  const vy0 = Math.min(v.y1, v.y2), vy1 = Math.max(v.y1, v.y2);
+  const hx0 = Math.min(h.x1, h.x2), hx1 = Math.max(h.x1, h.x2);
+  return x > hx0 + 0.5 && x < hx1 - 0.5 && y > vy0 + 0.5 && y < vy1 - 0.5;
+};
+let crossings = 0;
+for (let i = 0; i < allSegs.length; i++) {
+  for (let j = i + 1; j < allSegs.length; j++) {
+    if (allSegs[i].page !== allSegs[j].page) continue;
+    if (segCollinearOverlap(allSegs[i], allSegs[j])) validation.duplicateSegments.push({ page: pageResults[allSegs[i].page].name, a: allSegs[i], b: allSegs[j] });
+    if (segCross(allSegs[i], allSegs[j])) crossings++;
+  }
+}
+validation.plannedCrossings = crossings;
+validation.segmentsPlanned = allSegs.length;
+// Grid audit: every component pin, label anchor and wire vertex must be on 10 units.
+for (const c of placedInstances) {
+  for (const pin of (c.pins || [])) {
+    if (Math.abs(pin.x / GRID - Math.round(pin.x / GRID)) > 0.01 || Math.abs(pin.y / GRID - Math.round(pin.y / GRID)) > 0.01) {
+      validation.gridAudit.offGrid.push({ kind: 'pin', ref: c.designator, pin: pin.number, x: r1(pin.x), y: r1(pin.y) });
+    }
+  }
+}
+for (const p of ports) {
+  if (Math.abs(p.x / GRID - Math.round(p.x / GRID)) > 0.01 || Math.abs(p.y / GRID - Math.round(p.y / GRID)) > 0.01) validation.gridAudit.offGrid.push({ kind: 'label', net: p.net, x: r1(p.x), y: r1(p.y) });
+}
+for (const w of plannedWires) {
+  for (const [x, y] of w.pts) if (Math.abs(x / GRID - Math.round(x / GRID)) > 0.01 || Math.abs(y / GRID - Math.round(y / GRID)) > 0.01) validation.gridAudit.offGrid.push({ kind: 'wire', net: w.net, x: r1(x), y: r1(y) });
+}
+validation.gridAudit.count = validation.gridAudit.offGrid.length;
+
+// Netlist comparison: read the real connectivity back out of the schematic.
+let actualNetlist = null;
+let netCheck = { checked: 0, opens: [], shorts: [], missing: [], extra: [], unplaced: [] };
+try {
+  await ensurePage(0);
+  const actual = new Map(); // designator|pin -> net
+  const netlists = [];
+  for (const pr of pageResults) {
+    await eda.dmt_EditorControl.openDocument(pr.uuid);
+    await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 90000 });
+    let raw = '';
+    try {
+      raw = String(await eda.sch_Netlist.getNetlist('JLCEDA') || '');
+    } catch (e) { note('netlist api failed: ' + e); }
+    if (!raw) {
+      try {
+        const file = await eda.sch_ManufactureData.getNetlistFile('boardblocks_netlist', 'JLCEDA');
+        if (file && typeof file.text === 'function') raw = await file.text();
+      } catch (e) { note('netlist file failed: ' + e); }
+    }
+    let doc = null;
+    try { doc = JSON.parse(raw); } catch (e) { note('netlist parse failed: ' + e); }
+    if (!doc) continue;
+    netlists.push(doc);
+    for (const [key, comp] of Object.entries(doc.components || {})) {
+      const ref = String((comp.props || {}).Designator || key);
+      for (const [pin, info] of Object.entries(comp.pinInfoMap || {})) {
+        const net = String(info.net || '');
+        if (net) actual.set(ref + '|' + String(pin), net);
+        else if (!actual.has(ref + '|' + String(pin))) actual.set(ref + '|' + String(pin), '');
+      }
+    }
+  }
+  actualNetlist = netlists.length ? netlists[0] : null;
+  netCheck.pages = netlists.length;
+  netCheck.components_seen = new Set([...actual.keys()].map((k) => k.split('|')[0])).size;
+  const expected = new Map(); // net -> [designator|pin]
+  for (const [name, legs] of netLegs) {
+    for (const leg of legs) {
+      const key = leg.component.designator + '|' + String(leg.geomPin.pinNumber);
+      if (!expected.has(name)) expected.set(name, []);
+      expected.get(name).push(key);
+    }
+  }
+  const actualGroups = new Map();
+  for (const [key, net] of actual) {
+    if (!net) continue;
+    if (!actualGroups.has(net)) actualGroups.set(net, []);
+    actualGroups.get(net).push(key);
+  }
+  const keyToActualNet = new Map();
+  for (const [net, keys] of actualGroups) for (const k of keys) keyToActualNet.set(k, net);
+  const netToKeys = new Map();
+  for (const [net, keys] of actualGroups) netToKeys.set(net, new Set(keys));
+  for (const [name, keys] of expected) {
+    netCheck.checked++;
+    const groups = new Map();
+    for (const k of keys) {
+      const a = actual.get(k);
+      if (!a) netCheck.missing.push({ net: name, pin: k, reason: 'pin is not placed / not present in the EDA netlist' });
+      else if (!a) netCheck.opens.push({ net: name, pin: k, reason: 'unconnected in EDA' });
+      else groups.set(a, (groups.get(a) || 0) + 1);
+    }
+    if (groups.size > 1) netCheck.opens.push({ net: name, pins: keys, actual: [...groups.keys()], reason: 'design net split over several EDA nets' });
+  }
+  // Shorts: one EDA net carrying pins of two different design nets.
+  const keyToDesign = new Map();
+  for (const [name, keys] of expected) for (const k of keys) keyToDesign.set(k, name);
+  for (const [net, keys] of actualGroups) {
+    const designs = new Set();
+    for (const k of keys) { const d = keyToDesign.get(k); if (d) designs.add(d); }
+    if (designs.size > 1) netCheck.shorts.push({ edaNet: net, designNets: [...designs], pins: keys });
+  }
+  const placedKeys = new Set();
+  for (const c of placedInstances) for (const pin of (c.pins || [])) placedKeys.add(c.designator + '|' + pin.number);
+  for (const [name, keys] of expected) for (const k of keys) if (!placedKeys.has(k)) netCheck.unplaced.push({ net: name, pin: k });
+} catch (e) {
+  note('netlist verification failed: ' + e);
+  netCheck.error = String(e);
+}
+netCheck.openCount = netCheck.opens.length;
+netCheck.shortCount = netCheck.shorts.length;
+netCheck.missingCount = netCheck.missing.length;
+netCheck.pass = netCheck.openCount === 0 && netCheck.shortCount === 0 && netCheck.missingCount === 0;
 
 // ---------------------------------------------------------------------------
-// 18. ERC + SVG export
+// 21. ERC + SVG export
 // ---------------------------------------------------------------------------
-const svgExport = { name: null, b64: null, isZip: false };
+const ERC_NOTES = {
+  NETOBJECTONGRID: 'a net object (net label / net flag / wire vertex) is off the 10-unit schematic grid',
+  SHOWDANDLING: 'a net has only one pin: the net label has nothing to join on this net (single-pin net, reported in validation.single_pin_nets)',
+  CHECKFLOATPIN: 'a symbol pin is not connected by any net / label / flag (no-connect flags are added for unused pins)',
+  ATTRMATCHCODE: 'component attributes differ from the library supplier part (device standardisation check)',
+  IRREFDES: 'designator format is illegal',
+  AUTOREFDES: 'designator is not assigned',
+  REPEATREFDES: 'duplicate designator',
+  'IN-IN': 'pin direction conflict', 'OUT-OUT': 'pin direction conflict',
+};
 let drc = [];
+const ercSummary = { total: 0, fatal: 0, error: 0, warn: 0, byRule: {}, byType: {}, severe: [], notes: ERC_NOTES };
 for (const pr of pageResults) {
-  const tab = await eda.dmt_EditorControl.openDocument(pr.uuid);
-  await eda.dmt_EditorControl.waitForDocumentReady(tab);
+  await eda.dmt_EditorControl.openDocument(pr.uuid);
   await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 90000 });
   try { await eda.sch_Document.save(); } catch (e) { note('save failed: ' + e); }
-  await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 90000 }).catch(() => null);
 }
+await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 90000 }).catch(() => null);
 {
   let res = null;
   try { res = await eda.sch_Drc.check(true, false, true); } catch (e) { res = [{ type: 'error', rule: 'CHECK_FAILED', detail: String(e) }]; }
@@ -1768,13 +2085,24 @@ for (const pr of pageResults) {
       const name = bySheet.get(p.sheet);
       if (name && !sheets.includes(name)) sheets.push(name);
     }
-    return { ...v, pages: sheets, page: sheets[0] || '' };
+    const type = String(v.type || 'warn');
+    const rule = String(v.rule || 'UNKNOWN');
+    return { ...v, type, rule, pages: sheets, page: sheets[0] || '', note: ERC_NOTES[rule] || '' };
   });
   drc = mapped;
-  for (const pr of pageResults) {
-    pr.erc = mapped.filter((v) => (v.pages || []).includes(pr.name) || (v.pages || []).length === 0);
+  for (const item of mapped) {
+    ercSummary.total++;
+    if (item.type === 'fatalError') ercSummary.fatal++;
+    else if (item.type === 'error') ercSummary.error++;
+    else ercSummary.warn++;
+    ercSummary.byRule[item.rule] = (ercSummary.byRule[item.rule] || 0) + 1;
+    ercSummary.byType[item.type] = (ercSummary.byType[item.type] || 0) + 1;
+    if (item.type === 'fatalError' || item.type === 'error' || /SHORT|ONENETNAME|GLOBALNET|IRREFDES|REPEATREFDES/i.test(item.rule)) ercSummary.severe.push({ type: item.type, rule: item.rule, page: item.page, net: item.net || '' });
   }
+  ercSummary.pass = ercSummary.fatal === 0 && ercSummary.error === 0 && ercSummary.severe.length === 0;
+  for (const pr of pageResults) pr.erc = mapped.filter((v) => (v.pages || []).includes(pr.name) || (v.pages || []).length === 0);
 }
+const svgExport = { name: null, b64: null, isZip: false };
 try {
   const svg = await eda.sch_ManufactureData.getSvgFile('boardblocks_schematic');
   if (svg) {
@@ -1789,16 +2117,8 @@ try {
 } catch (e) { note('svg export failed: ' + e); }
 
 // ---------------------------------------------------------------------------
-// 19. Result
+// 22. Result
 // ---------------------------------------------------------------------------
-const placementReport = placedSpecs.filter((c) => !c.failed).map((c) => ({
-  ref: c.ref, mpn: c.mpn, kind: c.kind, block: c.blockKey || c.block, page: (c.page || 0) + 1,
-  pageName: c.page != null && pageResults[c.page] ? pageResults[c.page].name : '',
-  rotation: c.rot, designator: c.actualDesignator || c.ref,
-  match: c.libName, librarySymbol: c.libSymbol, supplierId: c.supplierId, footprint: c.footprint,
-  matchKind: c.matchKind, score: c.score, qty: c.qty,
-  bbox: c.bbox || null, pins: c.pins || [],
-}));
 let environment = null;
 try {
   environment = {
@@ -1811,7 +2131,21 @@ try {
     version: eda.sys_Environment.getEditorCurrentVersion ? eda.sys_Environment.getEditorCurrentVersion() : '',
   };
 } catch (e) { note('environment check failed: ' + e); }
-const directNets = [...new Map(connectivityPlan.directNets.map((d) => [d.net, d])).values()];
+const placementReport = placedInstances.map((c) => ({
+  ref: c.designator, bom_ref: c.ref, unit: c.unit, units: c.units,
+  mpn: c.mpn, kind: c.kind, block: c.blockKey || c.block, page: (c.page || 0) + 1,
+  pageName: c.page != null && pageResults[c.page] ? pageResults[c.page].name : '',
+  rotation: c.rot, designator: c.actualDesignator || c.designator,
+  match: c.libName, librarySymbol: c.libSymbol, supplierId: c.supplierId, footprint: c.footprint,
+  matchKind: c.matchKind, score: c.score, qty: c.qty,
+  bbox: c.bbox || null, pins: c.pins || [],
+}));
+const placedRefs = [...new Set(placedInstances.map((c) => c.ref))];
+const bomRefs = BOM.map((c) => String(c.ref || '').trim()).filter(Boolean);
+const missingRefs = new Set(missing.map((m) => String(m.ref || '')));
+const pageComponentReport = (pr) => pr.frames.flatMap((f) => f.block.components.filter((c) => !c.failed).map((c) => ({
+  ref: c.designator, bom_ref: c.ref, match: c.libName, supplierId: c.supplierId, block: f.block.key, bbox: c.bbox || null,
+})));
 return {
   projectUuid: boardUuid,
   schematicUuid: schUuid,
@@ -1821,40 +2155,58 @@ return {
   version: meta.version,
   titleBlocks,
   pages: pageResults.map((pr) => ({
-    name: pr.name, pageUuid: pr.uuid, count: pr.components.length,
+    name: pr.name, pageUuid: pr.uuid,
+    count: pr.frames.reduce((a, f) => a + f.block.components.filter((c) => !c.failed).length, 0),
     ports: ports.filter((p) => p.page === pr.index).length,
     labels: ports.filter((p) => p.page === pr.index).length,
-    wires: wires.filter((w) => w.page === pr.index).length,
+    wires: plannedWires.filter((w) => w.page === pr.index).length,
     powerFlags: powerFlags.filter((p) => p.page === pr.index).length,
-    blocks: pr.blocks.map((b) => ({ key: b.key, title: b.title, left: r1(b.left), top: r1(b.top), width: r1(b.width), height: r1(b.height), refs: b.components.filter((c) => !c.failed).map((c) => c.ref) })),
-    components: pr.components.map((c) => ({ ref: c.ref, match: c.libName, supplierId: c.supplierId, block: c.blockKey, bbox: c.bbox || null })),
-    title_block: titleBlocks[pr.index] || null,
+    blocks: pr.frames.map((f) => ({
+      key: f.block.key, title: f.block.title, left: r1(f.minX), top: r1(f.maxY), width: r1(f.width), height: r1(f.height),
+      content: { width: r1(boxW(f.block.content)), height: r1(boxH(f.block.content)) },
+      refs: f.block.components.filter((c) => !c.failed).map((c) => c.designator),
+    })),
+    components: pageComponentReport(pr),
+    title_block: pr.title_block || null,
+    info_panel: pr.info || null,
     erc: pr.erc,
   })),
-  totalPlaced: placedSpecs.filter((c) => !c.failed).length,
+  totalPlaced: placedRefs.length,
+  bomTotal: bomRefs.length,
+  bomRefsPlaced: placedRefs,
+  bomRefsMissing: [...missingRefs],
+  instancesPlaced: placedInstances.length,
+  units: unitPlans,
   totalComponents: BOM.length,
   bomQtyTotal: BOM.reduce((a, c) => a + Number(c.qty || 1), 0),
   ports: ports.length,
   labels: ports.length,
   powerFlags: powerFlags.length,
-  wires: wires.length,
+  wires: plannedWires.length,
   plannedWires,
+  frameRects,
   connectivity: {
-    directNets: directNets,
+    directNets: [...new Map(connectivityPlan.directNets.map((d) => [d.net, d])).values()],
+    directNetCount: directNetNames.length,
     localBranches: connectivityPlan.localBranches,
     failedRoutes: connectivityPlan.failedRoutes,
     labelConflicts,
+    singlePinNets: singlePiNetNets,
+    labelsByBlock: activeBlocks.map((b) => ({ block: b.key, labels: b.labels.length, wires: b.wirePaths.length })),
   },
   missing,
   pendingMcu,
-  unresolved: [],
+  unresolved,
   netConflicts,
+  noConnect,
   failedRoutes: connectivityPlan.failedRoutes,
   drc,
+  ercSummary,
   svg: svgExport,
   validation,
+  netCheck,
   placement: placementReport,
-  schemaVersion: 2,
+  schemaVersion: 3,
   generator: 'boardblocks/eda_schematic.js',
   log,
 };

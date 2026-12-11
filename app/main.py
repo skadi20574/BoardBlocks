@@ -293,17 +293,36 @@ class SettingsIn(BaseModel):
     clear_key: bool = False
 
 
+class McuChoiceIn(BaseModel):
+    """User-confirmed MCU choice. Never inferred, never auto-substituted."""
+
+    mpn: str = Field(default="", max_length=120)
+    lcsc: str = Field(default="", max_length=40)
+    package: str = Field(default="", max_length=80)
+    pins: int | None = Field(default=None, ge=0, le=2000)
+    source: str = Field(default="user_selection", max_length=40)
+    regenerate: bool = True
+
+
 @app.get("/")
 async def index() -> FileResponse:
     return FileResponse(STATIC / "index.html")
 
 
 def _with_runtime(project: dict[str, Any]) -> dict[str, Any]:
+    messages = [
+        {**message, "agent": _agent_for_message(message)}
+        for message in (project.get("messages") or [])
+        if isinstance(message, dict)
+    ]
     return {
         **project,
+        "messages": messages,
         "runtime": runtime.build(project),
         "gates": _gates(project),
         "required_artifacts": REQUIRED_ARTIFACTS,
+        "subagents": _subagents_view(project, messages),
+        "pending_mcu": _pending_mcu_view(project),
     }
 
 
@@ -351,6 +370,172 @@ def _record_agent_run(project: dict[str, Any], stage: str, data: Any, meta: dict
             "result": data,
         }
     )
+
+
+# --- agent / message grouping ------------------------------------------------
+# The UI's first pane shows only the user + main agent. Messages written by
+# tools/subagents carry an explicit ``agent`` object; legacy messages that only
+# have a ``provider`` are grouped by that provider (or by their own existing
+# "规划 Agent"/"审查 Agent" prefix). Nothing is synthesized here: every group
+# only references messages/runs that already exist in the project.
+
+AGENT_MAIN: dict[str, Any] = {"id": "main", "name": "BoardBlocks", "role": "main"}
+AGENT_PLAN: dict[str, Any] = {"id": "plan", "name": "规划 Agent", "role": "subagent"}
+AGENT_REVIEW: dict[str, Any] = {"id": "review", "name": "审查 Agent", "role": "subagent"}
+TOOL_AGENTS: dict[str, dict[str, Any]] = {
+    "lceda-pro": {"id": "eda", "name": "嘉立创 EDA", "role": "tool", "provider": "lceda-pro"},
+    "eda-library": {"id": "eda-library", "name": "嘉立创库核对", "role": "tool", "provider": "eda-library"},
+    "eda-mode": {"id": "eda-mode", "name": "EDA 环境快照", "role": "tool", "provider": "eda-mode"},
+    "mcu-confirm": {"id": "mcu", "name": "主控确认", "role": "tool", "provider": "mcu-confirm"},
+}
+
+
+def _agent_for_message(message: dict[str, Any]) -> dict[str, Any]:
+    explicit = message.get("agent")
+    if isinstance(explicit, dict) and explicit.get("id"):
+        meta = {
+            "id": str(explicit["id"]),
+            "name": str(explicit.get("name") or explicit["id"]),
+            "role": str(explicit.get("role") or "tool"),
+        }
+        if explicit.get("provider"):
+            meta["provider"] = str(explicit["provider"])
+        return meta
+    if str(message.get("role") or "") == "user":
+        return {"id": "user", "name": "你", "role": "user"}
+    provider = str(message.get("provider") or "")
+    if provider in TOOL_AGENTS:
+        return dict(TOOL_AGENTS[provider])
+    content = str(message.get("content") or "")
+    # Legacy messages predate the explicit agent field. Only group by a prefix
+    # that the message itself already contains; never split/re-label user text.
+    if content.startswith("规划 Agent"):
+        return dict(AGENT_PLAN)
+    if content.startswith("规划模型"):
+        return dict(AGENT_PLAN)
+    if "审查 Agent" in content[:160]:
+        return dict(AGENT_REVIEW)
+    return dict(AGENT_MAIN)
+
+
+def _run_agent_id(run: dict[str, Any]) -> str:
+    stage = str(run.get("stage") or "")
+    if stage == "plan":
+        return "plan"
+    if stage.endswith(".review"):
+        return "review"
+    return ""
+
+
+def _subagents_view(project: dict[str, Any], messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Group existing messages/runs per subagent for the collapsed UI rows."""
+    runs = project.get("agent_runs") or []
+    active = project.get("active_agent") if isinstance(project.get("active_agent"), dict) else None
+    groups: dict[str, dict[str, Any]] = {}
+
+    def group(agent: dict[str, Any]) -> dict[str, Any]:
+        gid = str(agent.get("id") or "")
+        item = groups.setdefault(
+            gid,
+            {
+                "id": gid,
+                "name": str(agent.get("name") or gid),
+                "role": str(agent.get("role") or "subagent"),
+                "provider": str(agent.get("provider") or ""),
+                "message_indexes": [],
+                "run_indexes": [],
+            },
+        )
+        return item
+
+    for idx, message in enumerate(messages):
+        agent = message.get("agent") or {}
+        if agent.get("role") in {"subagent", "tool"}:
+            group(agent)["message_indexes"].append(idx)
+    for idx, run in enumerate(runs):
+        if not isinstance(run, dict):
+            continue
+        agent_id = _run_agent_id(run)
+        if not agent_id:
+            continue
+        group(AGENT_PLAN if agent_id == "plan" else AGENT_REVIEW)["run_indexes"].append(idx)
+    if active and active.get("id"):
+        group(
+            {
+                "id": active.get("id"),
+                "name": active.get("name") or active.get("id"),
+                "role": active.get("role") or "subagent",
+                "provider": active.get("provider") or "",
+            }
+        )
+
+    result: list[dict[str, Any]] = []
+    for item in groups.values():
+        indexes = item["message_indexes"]
+        run_indexes = item["run_indexes"]
+        last = messages[indexes[-1]] if indexes else None
+        last_run = runs[run_indexes[-1]] if run_indexes and isinstance(runs[run_indexes[-1]], dict) else None
+        running = bool(active and active.get("id") == item["id"])
+        error = bool(
+            (last_run and (last_run.get("status") == "error" or last_run.get("error")))
+            or (last and (last.get("status") == "error" or "失败" in str(last.get("content") or "")))
+        )
+        status = "running" if running else "error" if error else "done"
+        if running:
+            preview = str(active.get("detail") or active.get("task") or "正在运行")
+        elif last:
+            preview = " ".join(str(last.get("content") or "").split())
+        else:
+            preview = "暂无输出"
+        if len(preview) > 160:
+            preview = preview[:160] + "…"
+        item.update(
+            {
+                "status": status,
+                "running": running,
+                "current": preview,
+                "last_stage": str((last_run or {}).get("stage") or ""),
+                "updated_at": str((last or {}).get("at") or ""),
+                "message_count": len(indexes),
+                "run_count": len(run_indexes),
+            }
+        )
+        result.append(item)
+    order = {"running": 0, "error": 1, "done": 2}
+    result.sort(key=lambda row: (order.get(str(row.get("status")), 3), str(row.get("name"))))
+    return result
+
+
+def _pending_mcu_view(project: dict[str, Any]) -> dict[str, Any] | None:
+    """Read the real pending MCU payload; never invent candidates."""
+    direct = project.get("pending_mcu")
+    if isinstance(direct, dict) and direct:
+        return direct
+    for artifacts in (project.get("artifacts") or {}).values():
+        for artifact in artifacts or []:
+            if not isinstance(artifact, dict):
+                continue
+            content = artifact.get("content")
+            if not isinstance(content, dict):
+                continue
+            pending = content.get("pending_mcu")
+            if isinstance(pending, dict) and pending:
+                return pending
+            if content.get("schema") == "boardblocks/eda-pending-mcu/v1":
+                return content
+    return None
+
+
+def _set_active_agent(project_id: str, value: dict[str, Any] | None) -> None:
+    """Expose genuine backend progress for the subagent rows (no fake state)."""
+    live = get_project(project_id)
+    if not live:
+        return
+    if value:
+        live["active_agent"] = {**value, "at": value.get("at") or now_iso()}
+    else:
+        live.pop("active_agent", None)
+    save_project(live)
 
 
 @app.get("/api/health")
@@ -553,6 +738,146 @@ async def message(project_id: str, data: MessageIn) -> dict[str, Any]:
     return _with_runtime(project)
 
 
+def _mcu_choice_payload(data: McuChoiceIn) -> dict[str, Any]:
+    choice: dict[str, Any] = {
+        "mpn": data.mpn.strip(),
+        "lcsc": data.lcsc.strip().upper(),
+        "package": data.package.strip(),
+        "source": data.source.strip() or "user_selection",
+    }
+    if data.pins is not None:
+        choice["pins"] = data.pins
+    return choice
+
+
+async def _regenerate_eda(project_id: str, choice: dict[str, Any], previous_status: str) -> None:
+    """Re-run only the real EDA schematic for a user-confirmed MCU.
+
+    This deliberately does not call the model planner or rewrite the BOM: the
+    user chose an exact MPN/LCSC, so the generator is asked to place exactly it.
+    """
+    live = get_project(project_id)
+    ok = False
+    try:
+        if not live:
+            return
+        result = await asyncio.to_thread(eda_schematic.build, project_id, live["spec"], choice)
+        live = get_project(project_id) or live
+        artifacts = live.get("artifacts")
+        if not isinstance(artifacts, dict):
+            artifacts = {}
+            live["artifacts"] = artifacts
+        _apply_eda_result(project_id, live, artifacts, result)
+        ok = bool(result.get("ok"))
+        # The manifest is the source of truth after a rebuild; drop any stale
+        # top-level snapshot from an older run before exposing the new state.
+        live.pop("pending_mcu", None)
+        pending_now = _pending_mcu_view(live)
+        if pending_now:
+            live["pending_mcu"] = pending_now
+        live["mcu_choice_result"] = {
+            "ok": ok,
+            "choice": choice,
+            "pending_mcu": pending_now,
+            "at": now_iso(),
+        }
+        save_project(live)
+    except Exception as exc:  # noqa: BLE001
+        live = get_project(project_id)
+        if live:
+            live.setdefault("messages", []).append(
+                {
+                    "role": "assistant",
+                    "content": f"按你确认的主控重新生成 EDA 失败：{type(exc).__name__}: {exc}",
+                    "at": now_iso(),
+                    "provider": "mcu-confirm",
+                    "agent": dict(TOOL_AGENTS["mcu-confirm"]),
+                    "status": "error",
+                }
+            )
+            live["mcu_choice_result"] = {"ok": False, "choice": choice, "error": str(exc), "at": now_iso()}
+            save_project(live)
+    finally:
+        live = get_project(project_id)
+        if live:
+            live["running"] = False
+            live.pop("active_agent", None)
+            live["status"] = "done" if previous_status == "running" else (previous_status or "draft")
+            save_project(live)
+
+
+@app.post("/api/projects/{project_id}/eda/select-mcu")
+async def select_mcu(project_id: str, data: McuChoiceIn) -> dict[str, Any]:
+    """Persist an exact user MCU choice and (optionally) regenerate the EDA schematic."""
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    if project.get("running"):
+        raise HTTPException(status_code=409, detail="项目正在生成中，请等待本轮结束再确认主控。")
+    spec = project.get("spec")
+    if not isinstance(spec, dict) or not (spec.get("design") or {}).get("components"):
+        raise HTTPException(
+            status_code=409,
+            detail="项目还没有可确认主控的设计；请先生成到原理图阶段。",
+        )
+    choice = _mcu_choice_payload(data)
+    if not choice["mpn"] and not choice["lcsc"]:
+        raise HTTPException(status_code=422, detail="需要 mpn 或 lcsc 才能确认主控，不能只提交封装。")
+    try:
+        updated = eda_schematic.apply_mcu_choice(spec, choice)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    project["spec"] = updated
+    project["mcu_choice"] = choice
+    previous_status = str(project.get("status") or "draft")
+    project.setdefault("messages", []).append(
+        {
+            "role": "assistant",
+            "content": (
+                f"已记录主控确认：{choice['mpn'] or choice['lcsc']}"
+                + (f" / {choice['lcsc']}" if choice["lcsc"] else "")
+                + (f" / {choice['package']}" if choice["package"] else "")
+                + f"（source={choice['source']}）。"
+                + ("正在按该型号重新生成嘉立创 EDA 原理图。" if data.regenerate else "尚未重新生成 EDA。")
+            ),
+            "at": now_iso(),
+            "provider": "mcu-confirm",
+            "agent": dict(TOOL_AGENTS["mcu-confirm"]),
+        }
+    )
+    if data.regenerate:
+        project["status"] = "running"
+        project["running"] = True
+        project["active_agent"] = {
+            "id": "mcu",
+            "name": "主控确认",
+            "role": "tool",
+            "provider": "mcu-confirm",
+            "detail": f"正在按 {choice['mpn'] or choice['lcsc']} 重新生成 EDA 原理图",
+            "stage": "schematic",
+            "at": now_iso(),
+        }
+        save_project(project)
+        task = asyncio.create_task(_regenerate_eda(project_id, choice, previous_status))
+        _TASKS.add(task)
+        task.add_done_callback(_TASKS.discard)
+        return {
+            "ok": True,
+            "started": True,
+            "choice": choice,
+            "pending_mcu": _pending_mcu_view(project),
+            "project": _with_runtime(project),
+        }
+    save_project(project)
+    return {
+        "ok": True,
+        "started": False,
+        "choice": choice,
+        "pending_mcu": _pending_mcu_view(project),
+        "project": _with_runtime(project),
+    }
+
+
 def _artifact_media(artifact: dict[str, Any]) -> tuple[str, str]:
     content = artifact.get("content")
     if not isinstance(content, str):
@@ -733,6 +1058,128 @@ async def delete_artifact_post(project_id: str, stage_id: str, artifact_id: str)
     return await _delete_artifact(project_id, stage_id, artifact_id)
 
 
+def _apply_eda_result(
+    project_id: str,
+    live: dict[str, Any],
+    artifacts: dict[str, list[dict[str, Any]]],
+    eda_result: dict[str, Any],
+) -> None:
+    """Store one real EDA build result, replacing the previous EDA artifacts.
+
+    Shared by the full run and the MCU-confirmation regeneration so both paths
+    expose the same ``eda_manifest.pending_mcu`` contract to the UI.
+    """
+    schematic = artifacts.setdefault("schematic", [])
+    schematic[:] = [a for a in schematic if not str(a.get("id") or "").startswith("eda_")]
+    if eda_result.get("ok"):
+        pages = eda_result.get("pages") or []
+        project_path = str(eda_result.get("project_path") or "")
+        design_dir = Path(project_path).parent if project_path else None
+        new_artifacts = []
+        for idx, page in enumerate(pages):
+            aid = "eda_schematic_svg" if idx == 0 else f"eda_schematic_p{idx + 1}_svg"
+            fname = "eda_schematic.svg" if idx == 0 else f"eda_schematic_p{idx + 1}.svg"
+            new_artifacts.append(
+                _artifact(
+                    aid,
+                    fname,
+                    "svg",
+                    page.get("svg"),
+                    f"嘉立创 EDA 真实导出：{page.get('name')} 页；分块框选 + 网络端口。",
+                    file=str(page.get("svg_path") or ""),
+                )
+            )
+        erc_files = (
+            [
+                str(design_dir / f"eda_{_eda_safe(str(page.get('name') or f'P{idx + 1}'))}_erc.json")
+                for idx, page in enumerate(pages)
+            ]
+            if design_dir
+            else []
+        )
+        new_artifacts.append(
+            _artifact(
+                "eda_erc",
+                "eda_erc.json",
+                "json",
+                eda_result.get("erc") or [],
+                "嘉立创 EDA sch_Drc.check 真实返回值。",
+                files=erc_files,
+            )
+        )
+        new_artifacts.append(
+            _artifact(
+                "eda_manifest",
+                "eda_manifest.json",
+                "json",
+                eda_result.get("manifest") or {},
+                "真实 EDA 工程、分页、器件与缺失清单。",
+                file=str(design_dir / "eda_manifest.json") if design_dir else "",
+            )
+        )
+        schematic[0:0] = new_artifacts
+        env = eda_result.get("environment") or {}
+        eda_mode = (
+            "offline" if env.get("offline") else
+            "half-offline" if env.get("halfOffline") else
+            "online" if env.get("online") else "unknown"
+        )
+        live["eda_mode"] = eda_mode
+        live["eda_environment"] = env
+        if eda_mode == "offline":
+            live.setdefault("messages", []).append(
+                {
+                    "role": "assistant",
+                    "content": (
+                        "嘉立创 EDA 当前处于**全离线模式**：在线器件库不可用，"
+                        "AT89C51RC-24PU / C613530 等在线器件搜不到。请切换到半离线或在线模式后重试。"
+                    ),
+                    "at": now_iso(),
+                    "provider": "eda-mode",
+                    "agent": dict(TOOL_AGENTS["eda-mode"]),
+                }
+            )
+        missing = eda_result.get("missing") or []
+        live.setdefault("messages", []).append(
+            {
+                "role": "assistant",
+                "content": (
+                    f"嘉立创 EDA 已生成真实原理图：{eda_result.get('placed_count', 0)}/"
+                    f"{eda_result.get('total_components', 0)} 个 BOM 器件，"
+                    f"{len(pages)} 页，{eda_result.get('labels', eda_result.get('ports', 0))} 个网络标签。"
+                    + (f"库中未找到：{', '.join(str(m.get('ref')) for m in missing[:8])}。" if missing else "")
+                    + f" EDA ERC 返回 {len(eda_result.get('erc') or [])} 条；见 eda_schematic*.svg / eda_manifest.json。"
+                ),
+                "at": now_iso(),
+                "provider": "lceda-pro",
+                "agent": dict(TOOL_AGENTS["lceda-pro"]),
+            }
+        )
+    else:
+        schematic.append(
+            _artifact(
+                "eda_error",
+                "eda_error.json",
+                "json",
+                eda_result,
+                "真实 EDA 原理图生成失败；保留错误现场。",
+            )
+        )
+        live.setdefault("messages", []).append(
+            {
+                "role": "assistant",
+                "content": f"嘉立创 EDA 原理图生成失败：{eda_result.get('error')}。没有用 Python SVG 冒充成功。",
+                "at": now_iso(),
+                "provider": "lceda-pro",
+                "agent": dict(TOOL_AGENTS["lceda-pro"]),
+            }
+        )
+    stage = next((s for s in live.get("stages", []) if s.get("id") == "schematic"), None)
+    if stage is not None:
+        stage["artifacts"] = [str(a.get("id")) for a in schematic if isinstance(a, dict)]
+    save_project(live)
+
+
 async def _run_project(project_id: str, until_stage: str | None = None) -> None:
     project = get_project(project_id)
     if not project:
@@ -751,11 +1198,32 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
         # 1) Model plans the design from the user description. No whitelist:
         # model output is accepted as a design draft, then validated by tools
         # and datasheet evidence downstream.
-        plan_data, plan_meta = await agent.plan(live)
+        _set_active_agent(
+            project_id,
+            {
+                "id": "plan",
+                "name": AGENT_PLAN["name"],
+                "role": "subagent",
+                "detail": "正在把需求拆成主控 / IO / 电源 / netlist 计划",
+                "stage": "plan",
+            },
+        )
+        try:
+            plan_data, plan_meta = await agent.plan(live)
+        finally:
+            _set_active_agent(project_id, None)
         live = get_project(project_id) or live
         accepted: list[str] = []
         if plan_data:
             live["spec"], accepted = agent.apply_plan(live["spec"], plan_data)
+            # Re-apply a user-confirmed MCU after plan regeneration so an explicit
+            # confirmation is never silently overwritten by the model plan.
+            pending_choice = live.get("mcu_choice")
+            if isinstance(pending_choice, dict) and (pending_choice.get("mpn") or pending_choice.get("lcsc")):
+                try:
+                    live["spec"] = eda_schematic.apply_mcu_choice(live["spec"], pending_choice)
+                except ValueError:
+                    pass
             _apply_meta(live, plan_meta)
             _record_agent_run(live, "plan", plan_data, plan_meta, accepted)
             mcu = live["spec"].get("mcu", {})
@@ -771,6 +1239,7 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
                     ),
                     "at": now_iso(),
                     "provider": plan_meta.get("label", ""),
+                    "agent": dict(AGENT_PLAN),
                 }
             )
             save_project(live)
@@ -782,6 +1251,7 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
                     "content": f"规划模型调用失败：{plan_meta.get('error', 'unknown')}。已保留确定性兜底，不会伪造模型结果。",
                     "at": now_iso(),
                     "provider": "error",
+                    "agent": dict(AGENT_PLAN),
                 }
             )
             save_project(live)
@@ -794,105 +1264,28 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
         # the Python netlist view: it places library symbols, adds power/ground
         # flags, exports the EDA SVG and runs the real EDA ERC.
         if live["spec"].get("design") and until_stage in {None, "schematic", "pcb", "fab", "bringup"}:
-            eda_result = await asyncio.to_thread(eda_schematic.build, project_id, live["spec"])
-            if eda_result.get("ok"):
-                pages = eda_result.get("pages") or []
-                project_path = str(eda_result.get("project_path") or "")
-                design_dir = Path(project_path).parent if project_path else None
-                new_artifacts = []
-                for idx, page in enumerate(pages):
-                    aid = "eda_schematic_svg" if idx == 0 else f"eda_schematic_p{idx + 1}_svg"
-                    fname = "eda_schematic.svg" if idx == 0 else f"eda_schematic_p{idx + 1}.svg"
-                    new_artifacts.append(
-                        _artifact(
-                            aid,
-                            fname,
-                            "svg",
-                            page.get("svg"),
-                            f"嘉立创 EDA 真实导出：{page.get('name')} 页；分块框选 + 网络端口。",
-                            file=str(page.get("svg_path") or ""),
-                        )
-                    )
-                erc_files = [
-                    str(design_dir / f"eda_{_eda_safe(str(page.get('name') or f'P{idx + 1}'))}_erc.json")
-                    for idx, page in enumerate(pages)
-                ] if design_dir else []
-                new_artifacts.append(
-                    _artifact(
-                        "eda_erc",
-                        "eda_erc.json",
-                        "json",
-                        eda_result.get("erc") or [],
-                        "嘉立创 EDA sch_Drc.check 真实返回值。",
-                        files=erc_files,
-                    )
+            _set_active_agent(
+                project_id,
+                {
+                    "id": "eda",
+                    "name": "嘉立创 EDA",
+                    "role": "tool",
+                    "provider": "lceda-pro",
+                    "detail": "正在放置符号 / 连线 / 导出 SVG / 运行 EDA ERC",
+                    "stage": "schematic",
+                },
+            )
+            try:
+                eda_result = await asyncio.to_thread(
+                    eda_schematic.build,
+                    project_id,
+                    live["spec"],
+                    live.get("mcu_choice") if isinstance(live.get("mcu_choice"), dict) else None,
                 )
-                new_artifacts.append(
-                    _artifact(
-                        "eda_manifest",
-                        "eda_manifest.json",
-                        "json",
-                        eda_result.get("manifest") or {},
-                        "真实 EDA 工程、分页、器件与缺失清单。",
-                        file=str(design_dir / "eda_manifest.json") if design_dir else "",
-                    )
-                )
-                artifacts["schematic"][0:0] = new_artifacts
-                env = eda_result.get("environment") or {}
-                eda_mode = (
-                    "offline" if env.get("offline") else
-                    "half-offline" if env.get("halfOffline") else
-                    "online" if env.get("online") else "unknown"
-                )
-                live["eda_mode"] = eda_mode
-                live["eda_environment"] = env
-                if eda_mode == "offline":
-                    live.setdefault("messages", []).append(
-                        {
-                            "role": "assistant",
-                            "content": (
-                                "嘉立创 EDA 当前处于**全离线模式**：在线器件库不可用，"
-                                "AT89C51RC-24PU / C613530 等在线器件搜不到。请切换到半离线或在线模式后重试。"
-                            ),
-                            "at": now_iso(),
-                            "provider": "eda-mode",
-                        }
-                    )
-                missing = eda_result.get("missing") or []
-                live.setdefault("messages", []).append(
-                    {
-                        "role": "assistant",
-                        "content": (
-                            f"嘉立创 EDA 已生成真实原理图：{eda_result.get('placed_count', 0)}/"
-                            f"{eda_result.get('total_components', 0)} 个 BOM 器件，"
-                            f"{len(pages)} 页，{eda_result.get('labels', eda_result.get('ports', 0))} 个网络标签。"
-                            + (f"库中未找到：{', '.join(str(m.get('ref')) for m in missing[:8])}。" if missing else "")
-                            + f" EDA ERC 返回 {len(eda_result.get('erc') or [])} 条；见 eda_schematic*.svg / eda_manifest.json。"
-                        ),
-                        "at": now_iso(),
-                        "provider": "lceda-pro",
-                    }
-                )
-                save_project(live)
-            else:
-                artifacts.setdefault("schematic", []).append(
-                    _artifact(
-                        "eda_error",
-                        "eda_error.json",
-                        "json",
-                        eda_result,
-                        "真实 EDA 原理图生成失败；保留错误现场。",
-                    )
-                )
-                live.setdefault("messages", []).append(
-                    {
-                        "role": "assistant",
-                        "content": f"嘉立创 EDA 原理图生成失败：{eda_result.get('error')}。没有用 Python SVG 冒充成功。",
-                        "at": now_iso(),
-                        "provider": "lceda-pro",
-                    }
-                )
-                save_project(live)
+            finally:
+                _set_active_agent(project_id, None)
+            live = get_project(project_id) or live
+            _apply_eda_result(project_id, live, artifacts, eda_result)
 
         # Real JLC library availability check for the critical parts. This is
         # a tool call, not a model guess: missing / alternative results are
@@ -908,7 +1301,22 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
             )
         ][:4]
         if critical:
-            lib = await asyncio.to_thread(eda_library.check_parts, critical)
+            _set_active_agent(
+                project_id,
+                {
+                    "id": "eda-library",
+                    "name": "嘉立创库核对",
+                    "role": "tool",
+                    "provider": "eda-library",
+                    "detail": "正在核对关键器件的嘉立创 EDA 系统库型号 / 封装 / 替代料",
+                    "stage": "sourcing",
+                },
+            )
+            try:
+                lib = await asyncio.to_thread(eda_library.check_parts, critical)
+            finally:
+                _set_active_agent(project_id, None)
+            live = get_project(project_id) or live
             artifacts.setdefault("sourcing", []).append(
                 _artifact(
                     "library_check",
@@ -932,6 +1340,7 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
                             ),
                             "at": now_iso(),
                             "provider": "eda-library",
+                            "agent": dict(TOOL_AGENTS["eda-library"]),
                         }
                     )
                 elif alternatives:
@@ -949,6 +1358,7 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
                             ),
                             "at": now_iso(),
                             "provider": "eda-library",
+                            "agent": dict(TOOL_AGENTS["eda-library"]),
                         }
                     )
             save_project(live)
@@ -998,7 +1408,21 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
                     payload["checks"] = next(
                         (a["content"] for a in stage_artifacts if a["id"] == "schematic_checks"), {}
                     )
-                review_data, review_meta = await agent.review(stage["id"], live, payload)
+                _set_active_agent(
+                    project_id,
+                    {
+                        "id": "review",
+                        "name": AGENT_REVIEW["name"],
+                        "role": "subagent",
+                        "detail": f"正在独立审查「{stage['title']}」的 netlist / 检查结果",
+                        "stage": f"{stage['id']}.review",
+                    },
+                )
+                try:
+                    review_data, review_meta = await agent.review(stage["id"], live, payload)
+                finally:
+                    _set_active_agent(project_id, None)
+                live = get_project(project_id) or live
                 _apply_meta(live, review_meta)
                 _record_agent_run(live, f"{stage['id']}.review", review_data, review_meta)
                 review = review_data or {}
@@ -1012,6 +1436,7 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
                         ),
                         "at": now_iso(),
                         "provider": review_meta.get("label", ""),
+                        "agent": dict(AGENT_REVIEW),
                     }
                 )
                 stage_artifacts.append(
@@ -1041,6 +1466,7 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
         if live:
             live["status"] = "done"
             live["running"] = False
+            live.pop("active_agent", None)
             live["current_stage"] = until_stage or "bringup"
             save_project(live)
     except Exception:
@@ -1048,6 +1474,7 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
         if live:
             live["status"] = "failed"
             live["running"] = False
+            live.pop("active_agent", None)
             save_project(live)
         raise
 

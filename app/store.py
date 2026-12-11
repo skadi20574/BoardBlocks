@@ -113,6 +113,9 @@ def reset_for_run(project: dict[str, Any]) -> None:
     project["artifacts"] = {}
     project["status"] = "running"
     project["running"] = True
+    project.pop("active_agent", None)
+    project.pop("mcu_choice_result", None)
+    project.pop("pending_mcu", None)
     stats = project.setdefault("stats", {})
     stats["steps"] = 0
     stats["tok_per_s"] = None

@@ -5,6 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>BoardBlocks · 飞线计划</title>
   <link rel="stylesheet" href="/static/styles.css">
+  <script>
+    try {
+      document.documentElement.dataset.railCollapsed =
+        localStorage.getItem("boardblocks.rail.collapsed") === "1" ? "1" : "0";
+    } catch (e) { /* localStorage may be unavailable; default expanded */ }
+  </script>
 </head>
 <body>
   <div class="bg-grid" aria-hidden="true"></div>
@@ -38,17 +44,26 @@
     </div>
   </header>
 
-  <div class="top-notice" id="topNotice" role="status" aria-live="polite" hidden>
-    <span class="notice-tag" id="noticeTag">EDA</span>
-    <span class="notice-text" id="noticeText"></span>
-    <button class="notice-action" id="noticeAction" type="button" hidden>补齐重新生成</button>
-    <button class="notice-close" id="noticeClose" type="button" aria-label="关闭通知" title="关闭（本次会话不再提示；切换项目或重新检测会再出现）">×</button>
+  <div class="notice-stack" id="noticeStack" role="region" aria-label="通知中心" aria-live="polite" hidden>
+    <div class="notice-stack-head">
+      <span class="eyebrow">NOTICES / 通知</span>
+      <span class="notice-stack-count" id="noticeCount">0</span>
+      <button class="notice-clear" id="noticeClear" type="button" title="关闭所有可关闭通知">全部关闭</button>
+    </div>
+    <div class="notice-list" id="noticeList"></div>
   </div>
 
   <div class="app">
-    <aside class="rail">
+    <aside class="rail" id="rail">
+      <button class="rail-toggle" id="railToggle" type="button" aria-expanded="true" aria-controls="stageList"
+        title="折叠 / 展开流程侧栏（本地记住）">
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path d="m10 3-5 5 5 5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span class="rail-toggle-label">收起</span>
+      </button>
       <div class="rail-head">
-        <span class="eyebrow">WORKFLOW</span>
+        <span class="eyebrow rail-eyebrow">WORKFLOW</span>
         <span class="rail-count" id="railCount">08 NODES</span>
       </div>
       <div class="stage-list" id="stageList"></div>
@@ -84,7 +99,30 @@
             </div>
             <span class="mode-badge" id="modeBadge">新手模式</span>
           </div>
+
+          <div class="mcu-card" id="mcuCard" hidden></div>
+
+          <div class="agent-strip" id="agentStrip" hidden>
+            <div class="agent-strip-head">
+              <span class="eyebrow">SUBAGENTS / 子代理</span>
+              <span class="agent-strip-meta" id="agentStripMeta"></span>
+            </div>
+            <div class="agent-rows" id="agentRows"></div>
+          </div>
+
           <div class="chat-log" id="chatLog"></div>
+
+          <div class="agent-view" id="agentView" hidden>
+            <div class="agent-view-head">
+              <button class="agent-back" id="agentBack" type="button">← 返回主对话</button>
+              <div class="agent-view-title">
+                <strong id="agentViewName">子代理</strong>
+                <span id="agentViewStatus"></span>
+              </div>
+            </div>
+            <div class="agent-view-log" id="agentViewLog"></div>
+          </div>
+
           <div class="quick-chips" id="quickChips">
             <button data-say="开始生成方案">开始生成方案</button>
             <button data-say="解释一下电源">解释电源</button>
@@ -218,7 +256,26 @@
     </div>
   </div>
 
-  <div class="toast" id="toast" hidden></div>
+  <div class="modal-backdrop" id="mcuModal" hidden>
+    <div class="modal mcu-modal">
+      <div class="modal-head">
+        <div>
+          <span class="eyebrow">MCU CONFIRMATION / 主控确认</span>
+          <h2 id="mcuModalTitle">确认主控</h2>
+        </div>
+        <button class="icon-btn" data-close="mcuModal" aria-label="关闭">×</button>
+      </div>
+      <div id="mcuModalBody"></div>
+      <p class="hint" id="mcuModalHint">
+        主控不会自动替换。只有精确 MPN/LCSC 命中嘉立创 EDA 系统库，或你明确上传符号后，生成器才会落位。
+      </p>
+      <div class="modal-actions">
+        <button class="btn ghost" data-close="mcuModal">取消</button>
+        <button class="btn primary" id="mcuConfirmBtn" type="button">确认并重新生成 EDA</button>
+      </div>
+    </div>
+  </div>
+
   <script src="/static/app.js" defer></script>
 </body>
 </html>
