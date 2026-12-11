@@ -54,9 +54,12 @@ def _js(spec: dict[str, Any], project_path: str) -> str:
     # 8051 part STC89C51RC / AT89S52 rather than the exact requested MPN.
     return f"""
 const projectPath = {json.dumps(project_path)};
+const design = {json.dumps(spec.get("design", {}), ensure_ascii=False)};
+let boardUuid=null;
 await eda.dmt_Project.waitForReady(projectPath, 120000);
 let info=null; for(let i=0;i<40;i++){{info=await eda.dmt_Project.getCurrentProjectInfo(); if(info&&info.data&&info.data.length)break; await new Promise(r=>eda.sys_Timer.setTimeoutTimer('eda'+i+'-'+Date.now(),500,r));}}
 if(!info||!info.data||!info.data.length) throw new Error('no boards');
+boardUuid=info.data[0].uuid;
 const schUuid=await eda.dmt_Schematic.createSchematic();
 if(!schUuid) throw new Error('no schematic');
 await eda.dmt_Project.waitForReady(schUuid,120000);
@@ -102,23 +105,23 @@ for(const p of placements){{
   }}
 }}
 // Name the EDA document, add module labels, and connect the key buses.
-try{{ await eda.dmt_Project.modifyProjectFriendlyName('AT89C51 Calendar / EDA draft'); }}catch(e){{}}
+try{{ if(boardUuid) await eda.dmt_Project.modifyProjectFriendlyName(boardUuid, 'AT89C51 Calendar / EDA draft'); }}catch(e){{}}
 try{{ await eda.dmt_Schematic.modifySchematicName(schUuid, 'AT89C51 Calendar / EDA draft'); }}catch(e){{}}
 try{{ await eda.dmt_Schematic.modifySchematicPageName(pageUuid, 'AT89C51 / EDA draft'); }}catch(e){{}}
 try{{ await eda.dmt_Schematic.modifySchematicPageTitleBlock(true, {{Company:{{showTitle:true,showValue:true,value:'BoardBlocks'}}}}); }}catch(e){{}}
 const byRef={{}}; for(const c of comps) byRef[c.ref]=c;
 const pin=(ref,needle)=>{{const c=byRef[ref]; if(!c||!c.pins)return null; return c.pins.find(p=>String(p.name||'').toUpperCase().includes(needle.toUpperCase()))||null;}};
 let wires=0;
-const wire=async (a,b,net)=>{{ if(!a||!b)return; try{{ await eda.sch_PrimitiveWire.create([[a.x,a.y,(a.x+b.x)/2,a.y],[(a.x+b.x)/2,a.y,(a.x+b.x)/2,b.y],[(a.x+b.x)/2,b.y,b.x,b.y]],net); wires++; }}catch(e){{}} }};
-await wire(pin('U1','P3.5'),pin('U2','SCLK'),'DS1302_SCLK');
-await wire(pin('U1','P3.6'),pin('U2','IO'),'DS1302_IO');
-await wire(pin('U1','P3.7'),pin('U2','CE'),'DS1302_CE');
-await wire(pin('U1','P2.2'),pin('U3','RS'),'LCD_RS');
-await wire(pin('U1','P2.3'),pin('U3','E'),'LCD_E');
-await wire(pin('U1','P0.4'),pin('U3','DB4'),'LCD_D4');
-await wire(pin('U1','P0.5'),pin('U3','DB5'),'LCD_D5');
-await wire(pin('U1','P0.6'),pin('U3','DB6'),'LCD_D6');
-await wire(pin('U1','P0.7'),pin('U3','DB7'),'LCD_D7');
+const wire=async (a,b,net,lane)=>{{ if(!a||!b)return; try{{ const mid=410+lane*22; await eda.sch_PrimitiveWire.create([[a.x,a.y,mid,a.y],[mid,a.y,mid,b.y],[mid,b.y,b.x,b.y]],net); wires++; }}catch(e){{}} }};
+await wire(pin('U1','P3.5'),pin('U2','SCLK'),'DS1302_SCLK',1);
+await wire(pin('U1','P3.6'),pin('U2','IO'),'DS1302_IO',2);
+await wire(pin('U1','P3.7'),pin('U2','CE'),'DS1302_CE',3);
+await wire(pin('U1','P2.2'),pin('U3','RS'),'LCD_RS',4);
+await wire(pin('U1','P2.3'),pin('U3','E'),'LCD_E',5);
+await wire(pin('U1','P0.4'),pin('U3','DB4'),'LCD_D4',6);
+await wire(pin('U1','P0.5'),pin('U3','DB5'),'LCD_D5',7);
+await wire(pin('U1','P0.6'),pin('U3','DB6'),'LCD_D6',8);
+await wire(pin('U1','P0.7'),pin('U3','DB7'),'LCD_D7',9);
 for(const [x,y,label] of [[60,430,'8051 MCU'],[820,300,'DS1302 RTC'],[820,570,'LCM1602 LCD']]){{
   try{{ await eda.sch_PrimitiveText.create(x,y,label,0,'#333333','Arial',18,true,false,false,1); }}catch(e){{}}
 }}
@@ -128,7 +131,57 @@ let svgText=null;
 if(svg){{ try{{svgText=await svg.text();}}catch(e){{svgText=null;}} }}
 let drc=null;
 try{{drc=await eda.sch_Drc.check(true,false,true);}}catch(e){{drc={{error:String(e)}};}}
-return {{schUuid,pageUuid,comps,wires,svg:{{name:svg&&svg.name,size:svg&&svg.size,text:svgText}},drc}};
+
+// Second sheet: peripheral / minimum-system parts. These are placed from the
+// model BOM; the page is deliberately a component sheet, not yet fully wired.
+const p2=await eda.dmt_Schematic.createSchematicPage(schUuid);
+let page2Count=0;
+let svg2Text=null;
+let drc2=null;
+let ports2=0;
+const netByPin={{}};
+for(const n of (design.nets||[])){{ for(const p of (n.pins||[])) netByPin[p]=n.name; }}
+if(p2){{
+  const tab2=await eda.dmt_EditorControl.openDocument(p2);
+  await eda.dmt_EditorControl.waitForDocumentReady(tab2);
+  await eda.sch_Document.waitForAllDocsConsistent({{timeoutMs:60000}});
+  const pdefs=[
+    ['Y1','HC-49S'],['C3','30pF 0603'],['C4','30pF 0603'],['C5','10uF 0805'],
+    ['R1','C21190'],['SW1','6x6'],['Q1','S8050'],['D1','LED 3mm'],
+    ['D2','SMAJ5.0A'],['F1','fuse 500mA'],['J1','USB-C 16P'],['J2','2x5 2.54mm']
+  ];
+  const p2pos={{Y1:[100,620],C3:[100,540],C4:[200,540],C5:[350,540],R1:[350,620],SW1:[470,620],Q1:[100,430],D1:[220,430],D2:[350,430],F1:[650,620],J1:[770,620],J2:[700,430]}};
+  let pi=0;
+  for(const [ref,q] of pdefs){{
+    let rows=[];
+    try{{ rows=await eda.lib_Device.search(q, sys, undefined, undefined, 5, 1); }}catch(e){{}}
+    if(!rows||!rows.length) continue;
+    const pos=p2pos[ref] || [100+(pi%3)*340, 100+Math.floor(pi/3)*120];
+    const x=pos[0], y=pos[1];
+    try{{
+      const c=await eda.sch_PrimitiveComponent.create(rows[0],x,y,undefined,0,false,true,true);
+      const pins=await eda.sch_PrimitiveComponent.getAllPinsByPrimitiveId(c.getState_PrimitiveId());
+      for(const pin of (pins||[])){{
+        const n=(pin.pinName||'').toUpperCase();
+        const netName=netByPin[ref+'.'+pin.pinNumber] || netByPin[ref+'.'+pin.pinName];
+        if(n.includes('VCC')||n.includes('VDD')){{ try{{await eda.sch_PrimitiveComponent.createNetFlag('Power','5V',pin.x,pin.y);}}catch(e){{}} }}
+        if(n.includes('GND')||n.includes('VSS')){{ try{{await eda.sch_PrimitiveComponent.createNetFlag('Ground','GND',pin.x,pin.y);}}catch(e){{}} }}
+        if(netName && ['5V','GND','RST','XTAL1','XTAL2','KEY1','KEY2','KEY3','KEY4','BUZZ','BUZZ_B','LED','LED_A','DS1302_X1','DS1302_X2','DS1302_VCC1'].includes(netName)){{
+          try{{await eda.sch_PrimitiveComponent.createNetPort('BI',netName,pin.x,pin.y); ports2++;}}catch(e){{}}
+        }}
+      }}
+      try{{await eda.sch_PrimitiveText.create(x,y-45,ref,0,'#333333','Arial',18,true,false,false,1);}}catch(e){{}}
+      page2Count++; pi++;
+    }}catch(e){{}}
+  }}
+  for(const [label,x,y] of [['CLOCK',60,700],['RESET',310,700],['BUZZER / LED',60,500],['POWER INPUT',620,700],['ISP / DEBUG',650,500]]){{
+    try{{await eda.sch_PrimitiveText.create(x,y,label,0,'#333333','Arial',20,true,false,false,1);}}catch(e){{}}
+  }}
+  try{{await eda.sch_Document.save();}}catch(e){{}}
+  try{{const s2=await eda.sch_ManufactureData.getSvgFile('eda_schematic_p2'); if(s2) svg2Text=await s2.text();}}catch(e){{}}
+  try{{drc2=await eda.sch_Drc.check(true,false,true);}}catch(e){{drc2={{error:String(e)}};}}
+}}
+return {{schUuid,pageUuid,comps,wires,svg:{{name:svg&&svg.name,size:svg&&svg.size,text:svgText}},drc,page2Count,ports2,svg2:svg2Text,drc2}};
 """
 
 
@@ -158,13 +211,20 @@ def build(project_id: str, spec: dict[str, Any]) -> dict[str, Any]:
     svg_path = dst / "eda_schematic.svg"
     svg_path.write_text(svg_text, encoding="utf-8")
     (dst / "eda_erc.json").write_text(json.dumps(value.get("drc"), ensure_ascii=False, indent=2), encoding="utf-8")
+    svg2 = value.get("svg2")
+    if svg2:
+        (dst / "eda_schematic_p2.svg").write_text(svg2, encoding="utf-8")
     return {
         "ok": True,
         "svg": svg_text,
+        "svg2": svg2,
         "svg_path": str(svg_path),
         "project_path": str(project),
         "components": value.get("comps", []),
+        "page2_count": value.get("page2Count", 0),
+        "ports2": value.get("ports2", 0),
         "wires": value.get("wires", 0),
         "erc": value.get("drc"),
+        "erc2": value.get("drc2"),
         "note": "Real lceda-pro schematic draft; library alternatives may be used when exact MPN is unavailable.",
     }

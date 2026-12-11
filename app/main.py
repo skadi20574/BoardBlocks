@@ -377,6 +377,17 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
                         "嘉立创 EDA sch_Drc.check 真实返回值。",
                     ),
                 )
+                if eda_result.get("svg2"):
+                    artifacts["schematic"].insert(
+                        2,
+                        _artifact(
+                            "eda_schematic_p2_svg",
+                            "eda_schematic_p2.svg",
+                            "svg",
+                            eda_result["svg2"],
+                            "嘉立创 EDA 两页总览：核心页 + 外围页（外围页当前是器件放置/网络端口草稿，尚未完整布线）。",
+                        ),
+                    )
                 artifacts["schematic"].append(
                     _artifact(
                         "eda_manifest",
@@ -385,6 +396,8 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
                         {
                             "project_path": eda_result.get("project_path"),
                             "components": eda_result.get("components"),
+                            "peripheral_count": eda_result.get("page2_count", 0),
+                            "ports2": eda_result.get("ports2", 0),
                             "wires": eda_result.get("wires", 0),
                             "note": eda_result.get("note"),
                         },
@@ -402,7 +415,8 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
                                 for c in comps
                                 if c.get("match")
                             )
-                            + f"。连线 {eda_result.get('wires', 0)} 条；EDA ERC 返回 {len(eda_result.get('erc') or [])} 条；见 eda_schematic.svg / eda_erc.json。"
+                            + f"。核心页连线 {eda_result.get('wires', 0)} 条，外围页器件 {eda_result.get('page2_count', 0)} 个；"
+                            + f"EDA ERC 返回 {len(eda_result.get('erc') or [])} 条；见 eda_schematic.svg / eda_schematic_p2.svg / eda_erc.json。"
                         ),
                         "at": now_iso(),
                         "provider": "lceda-pro",
