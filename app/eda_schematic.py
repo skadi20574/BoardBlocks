@@ -1,22 +1,31 @@
 from __future__ import annotations
 
+import base64
 import json
+import os
 import re
 import shutil
 import subprocess
 import tempfile
+import zipfile
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-EXE = r"C:\Program Files\lceda-pro\lceda-pro.exe"
-FIXTURE = Path(__file__).resolve().parent.parent / "fixtures" / "eda_scratch"
-DESIGN_ROOT = Path(__file__).resolve().parent.parent / "data" / "eda_designs"
+EXE = Path(r"C:\Program Files\lceda-pro\lceda-pro.exe")
+ROOT = Path(__file__).resolve().parent.parent
+FIXTURE = ROOT / "fixtures" / "eda_scratch"
+DESIGN_ROOT = ROOT / "data" / "eda_designs"
+TEMPLATE = Path(__file__).resolve().parent / "eda_schematic.js"
+
+PRODUCT = "JLCEDA Pro"
+INVOKE_TIMEOUT_MS = 900_000
 
 
 def _run(args: list[str], timeout: int | None = None) -> dict[str, Any]:
     try:
         p = subprocess.run(
-            [EXE, *args],
+            [str(EXE), *args],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -25,206 +34,328 @@ def _run(args: list[str], timeout: int | None = None) -> dict[str, Any]:
         )
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": {"code": "TIMEOUT"}}
+    except OSError as exc:
+        return {"ok": False, "error": {"code": "EXE_FAILED", "message": str(exc)}}
     try:
         return json.loads((p.stdout or "").strip())
     except Exception:
-        return {"ok": False, "error": {"code": "BAD_OUTPUT", "raw": (p.stdout or "")[:300]}}
+        return {
+            "ok": False,
+            "error": {
+                "code": "BAD_OUTPUT",
+                "raw": (p.stdout or "")[:800],
+                "stderr": (p.stderr or "")[:800],
+            },
+        }
 
 
-def _invoke(sid: str, code: str, timeout: int = 120_000) -> dict[str, Any]:
+def _invoke(sid: str, code: str, timeout: int = INVOKE_TIMEOUT_MS) -> dict[str, Any]:
     fd, path = tempfile.mkstemp(prefix="eda_sch_", suffix=".js", text=True)
     try:
-        with open(fd, "w", encoding="utf-8", newline="\n") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write(code)
         return _run(
-            ["invoke", "--session", sid, "--code-file", path, "--ext-uuid", "eda", "--timeout", str(timeout)]
+            ["invoke", "--session", sid, "--code-file", path, "--ext-uuid", "eda", "--timeout", str(timeout)],
+            timeout=timeout / 1000 + 120,
         )
     finally:
         try:
-            import os
-
             os.unlink(path)
         except OSError:
             pass
 
 
-def _js(spec: dict[str, Any], project_path: str) -> str:
-    mcu = (spec.get("mcu") or {}).get("part") or "AT89C51"
-    # Search terms are intentionally broad: the library may name an equivalent
-    # 8051 part STC89C51RC / AT89S52 rather than the exact requested MPN.
-    return f"""
-const projectPath = {json.dumps(project_path)};
-const design = {json.dumps(spec.get("design", {}), ensure_ascii=False)};
-let boardUuid=null;
-await eda.dmt_Project.waitForReady(projectPath, 120000);
-let info=null; for(let i=0;i<40;i++){{info=await eda.dmt_Project.getCurrentProjectInfo(); if(info&&info.data&&info.data.length)break; await new Promise(r=>eda.sys_Timer.setTimeoutTimer('eda'+i+'-'+Date.now(),500,r));}}
-if(!info||!info.data||!info.data.length) throw new Error('no boards');
-boardUuid=info.data[0].uuid;
-const schUuid=await eda.dmt_Schematic.createSchematic();
-if(!schUuid) throw new Error('no schematic');
-await eda.dmt_Project.waitForReady(schUuid,120000);
-const schInfo=await eda.dmt_Schematic.getSchematicInfo(schUuid);
-const pageUuid=(schInfo.page&&schInfo.page[0]&&schInfo.page[0].uuid) || (await eda.dmt_Schematic.createSchematicPage(schUuid));
-if(!pageUuid) throw new Error('no page');
-const tab=await eda.dmt_EditorControl.openDocument(pageUuid);
-await eda.dmt_EditorControl.waitForDocumentReady(tab);
-await eda.sch_Document.waitForAllDocsConsistent({{timeoutMs:60000}});
-const sys=await eda.lib_LibrariesList.getSystemLibraryUuid();
-const placements=[
-  {{ref:'U1', queries:{json.dumps([mcu, 'STC89C51', 'AT89S52', 'AT89C51'])}, x:300, y:430}},
-  {{ref:'U2', queries:['DS1302','DS1302+'], x:700, y:300}},
-  {{ref:'U3', queries:['LCM1602K','LCM1602','1602','LCD1602'], x:700, y:570}}
-];
-const comps=[];
-for(const p of placements){{
-  let hit=null;
-  for(const q of p.queries){{
-    const rows=await eda.lib_Device.search(q, sys, undefined, undefined, 10, 1);
-    if(!rows||!rows.length) continue;
-    // Prefer 40-pin DIP for the MCU; prefer a real 1602 module for the display.
-    if(p.ref==='U3'){{
-      hit=rows.find(r=>/LCM1602|LCD1602/i.test(r.name||'') && /MODULE/i.test(r.footprintName||'')) ||
-          rows.find(r=>/LCM1602|LCD1602/i.test(r.name||''));
-    }} else {{
-      hit=rows.find(r=>p.ref==='U1' && /DIP-40|PDIP-40/i.test(r.footprintName||'')) || rows[0];
-    }}
-    if(hit) break;
-  }}
-  if(!hit){{comps.push({{ref:p.ref,error:'no library match',queries:p.queries}}); continue;}}
-  const c=await eda.sch_PrimitiveComponent.create(hit,p.x,p.y,undefined,0,false,true,true);
-  const pins=await eda.sch_PrimitiveComponent.getAllPinsByPrimitiveId(c.getState_PrimitiveId());
-  comps.push({{ref:p.ref,id:c.getState_PrimitiveId(),match:hit.name,supplierId:hit.supplierId,package:hit.footprintName,pins:(pins||[]).map(x=>({{n:x.pinNumber,name:x.pinName,x:x.x,y:x.y}}))}});
-  for(const pin of (pins||[])){{
-    const n=(pin.pinName||'').toUpperCase();
-    if(n.includes('VCC')||n.includes('VDD')||n==='VIN'){{
-      try{{await eda.sch_PrimitiveComponent.createNetFlag('Power','5V',pin.x,pin.y);}}catch(e){{}}
-    }}
-    if(n.includes('GND')||n.includes('VSS')){{
-      try{{await eda.sch_PrimitiveComponent.createNetFlag('Ground','GND',pin.x,pin.y);}}catch(e){{}}
-    }}
-  }}
-}}
-// Name the EDA document, add module labels, and connect the key buses.
-try{{ if(boardUuid) await eda.dmt_Project.modifyProjectFriendlyName(boardUuid, 'AT89C51 Calendar / EDA draft'); }}catch(e){{}}
-try{{ await eda.dmt_Schematic.modifySchematicName(schUuid, 'AT89C51 Calendar / EDA draft'); }}catch(e){{}}
-try{{ await eda.dmt_Schematic.modifySchematicPageName(pageUuid, 'AT89C51 / EDA draft'); }}catch(e){{}}
-try{{ await eda.dmt_Schematic.modifySchematicPageTitleBlock(true, {{Company:{{showTitle:true,showValue:true,value:'BoardBlocks'}}}}); }}catch(e){{}}
-const byRef={{}}; for(const c of comps) byRef[c.ref]=c;
-const pin=(ref,needle)=>{{const c=byRef[ref]; if(!c||!c.pins)return null; return c.pins.find(p=>String(p.name||'').toUpperCase().includes(needle.toUpperCase()))||null;}};
-let wires=0;
-const wire=async (a,b,net,lane)=>{{ if(!a||!b)return; try{{ const mid=410+lane*22; await eda.sch_PrimitiveWire.create([[a.x,a.y,mid,a.y],[mid,a.y,mid,b.y],[mid,b.y,b.x,b.y]],net); wires++; }}catch(e){{}} }};
-await wire(pin('U1','P3.5'),pin('U2','SCLK'),'DS1302_SCLK',1);
-await wire(pin('U1','P3.6'),pin('U2','IO'),'DS1302_IO',2);
-await wire(pin('U1','P3.7'),pin('U2','CE'),'DS1302_CE',3);
-await wire(pin('U1','P2.2'),pin('U3','RS'),'LCD_RS',4);
-await wire(pin('U1','P2.3'),pin('U3','E'),'LCD_E',5);
-await wire(pin('U1','P0.4'),pin('U3','DB4'),'LCD_D4',6);
-await wire(pin('U1','P0.5'),pin('U3','DB5'),'LCD_D5',7);
-await wire(pin('U1','P0.6'),pin('U3','DB6'),'LCD_D6',8);
-await wire(pin('U1','P0.7'),pin('U3','DB7'),'LCD_D7',9);
-for(const [x,y,label] of [[60,430,'8051 MCU'],[820,300,'DS1302 RTC'],[820,570,'LCM1602 LCD']]){{
-  try{{ await eda.sch_PrimitiveText.create(x,y,label,0,'#333333','Arial',18,true,false,false,1); }}catch(e){{}}
-}}
-await eda.sch_Document.save();
-const svg=await eda.sch_ManufactureData.getSvgFile('eda_schematic');
-let svgText=null;
-if(svg){{ try{{svgText=await svg.text();}}catch(e){{svgText=null;}} }}
-let drc=null;
-try{{drc=await eda.sch_Drc.check(true,false,true);}}catch(e){{drc={{error:String(e)}};}}
+def _safe(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", name or "page")
 
-// Second sheet: peripheral / minimum-system parts. These are placed from the
-// model BOM; the page is deliberately a component sheet, not yet fully wired.
-const p2=await eda.dmt_Schematic.createSchematicPage(schUuid);
-let page2Count=0;
-let svg2Text=null;
-let drc2=null;
-let ports2=0;
-const netByPin={{}};
-for(const n of (design.nets||[])){{ for(const p of (n.pins||[])) netByPin[p]=n.name; }}
-if(p2){{
-  const tab2=await eda.dmt_EditorControl.openDocument(p2);
-  await eda.dmt_EditorControl.waitForDocumentReady(tab2);
-  await eda.sch_Document.waitForAllDocsConsistent({{timeoutMs:60000}});
-  const pdefs=[
-    ['Y1','HC-49S'],['C3','30pF 0603'],['C4','30pF 0603'],['C5','10uF 0805'],
-    ['R1','C21190'],['SW1','6x6'],['Q1','S8050'],['D1','LED 3mm'],
-    ['D2','SMAJ5.0A'],['F1','fuse 500mA'],['J1','USB-C 16P'],['J2','2x5 2.54mm']
-  ];
-  const p2pos={{Y1:[100,620],C3:[100,540],C4:[200,540],C5:[350,540],R1:[350,620],SW1:[470,620],Q1:[100,430],D1:[220,430],D2:[350,430],F1:[650,620],J1:[770,620],J2:[700,430]}};
-  let pi=0;
-  for(const [ref,q] of pdefs){{
-    let rows=[];
-    try{{ rows=await eda.lib_Device.search(q, sys, undefined, undefined, 5, 1); }}catch(e){{}}
-    if(!rows||!rows.length) continue;
-    const pos=p2pos[ref] || [100+(pi%3)*340, 100+Math.floor(pi/3)*120];
-    const x=pos[0], y=pos[1];
-    try{{
-      const c=await eda.sch_PrimitiveComponent.create(rows[0],x,y,undefined,0,false,true,true);
-      const pins=await eda.sch_PrimitiveComponent.getAllPinsByPrimitiveId(c.getState_PrimitiveId());
-      for(const pin of (pins||[])){{
-        const n=(pin.pinName||'').toUpperCase();
-        const netName=netByPin[ref+'.'+pin.pinNumber] || netByPin[ref+'.'+pin.pinName];
-        if(n.includes('VCC')||n.includes('VDD')){{ try{{await eda.sch_PrimitiveComponent.createNetFlag('Power','5V',pin.x,pin.y);}}catch(e){{}} }}
-        if(n.includes('GND')||n.includes('VSS')){{ try{{await eda.sch_PrimitiveComponent.createNetFlag('Ground','GND',pin.x,pin.y);}}catch(e){{}} }}
-        if(netName && ['5V','GND','RST','XTAL1','XTAL2','KEY1','KEY2','KEY3','KEY4','BUZZ','BUZZ_B','LED','LED_A','DS1302_X1','DS1302_X2','DS1302_VCC1'].includes(netName)){{
-          try{{await eda.sch_PrimitiveComponent.createNetPort('BI',netName,pin.x,pin.y); ports2++;}}catch(e){{}}
-        }}
-      }}
-      try{{await eda.sch_PrimitiveText.create(x,y-45,ref,0,'#333333','Arial',18,true,false,false,1);}}catch(e){{}}
-      page2Count++; pi++;
-    }}catch(e){{}}
-  }}
-  for(const [label,x,y] of [['CLOCK',60,700],['RESET',310,700],['BUZZER / LED',60,500],['POWER INPUT',620,700],['ISP / DEBUG',650,500]]){{
-    try{{await eda.sch_PrimitiveText.create(x,y,label,0,'#333333','Arial',20,true,false,false,1);}}catch(e){{}}
-  }}
-  try{{await eda.sch_Document.save();}}catch(e){{}}
-  try{{const s2=await eda.sch_ManufactureData.getSvgFile('eda_schematic_p2'); if(s2) svg2Text=await s2.text();}}catch(e){{}}
-  try{{drc2=await eda.sch_Drc.check(true,false,true);}}catch(e){{drc2={{error:String(e)}};}}
-}}
-return {{schUuid,pageUuid,comps,wires,svg:{{name:svg&&svg.name,size:svg&&svg.size,text:svgText}},drc,page2Count,ports2,svg2:svg2Text,drc2}};
-"""
+
+def verify_professional() -> dict[str, Any]:
+    """Confirm the configured executable really is JLCEDA Pro, never the standard edition."""
+    info: dict[str, Any] = {
+        "exe": str(EXE),
+        "exists": EXE.exists(),
+        "product": "",
+        "version": "",
+        "endpoint": "",
+        "connected": False,
+        "professional": False,
+        "doctor": None,
+    }
+    if not EXE.exists():
+        info["error"] = "EDA_NOT_INSTALLED"
+        return info
+    doctor = _run(["doctor"], timeout=20)
+    info["doctor"] = doctor
+    value = (doctor.get("value") or {}) if doctor.get("ok") else {}
+    info["endpoint"] = str(value.get("endpoint") or "")
+    info["connected"] = bool(value.get("connected"))
+    info["bridge_version"] = value.get("bridgeVersion")
+    try:
+        p = subprocess.run(
+            [str(EXE), "--help"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+        )
+        first = next((ln.strip() for ln in (p.stdout or "").splitlines() if ln.strip()), "")
+        info["product"] = first
+    except Exception as exc:  # noqa: BLE001
+        info["product_error"] = type(exc).__name__
+    version_file = EXE.parent / "resources" / "app" / "version.txt"
+    try:
+        info["version"] = version_file.read_text(encoding="utf-8", errors="replace").split(",")[0].strip()
+    except Exception:  # noqa: BLE001
+        info["version"] = ""
+    info["professional"] = bool(PRODUCT.lower() in info["product"].lower() or "jlcedapro" in info["endpoint"].lower())
+    if not info["professional"]:
+        info["error"] = "EDA_NOT_PROFESSIONAL"
+    return info
+
+
+def _decode_svgs(svg: dict[str, Any], pages: list[dict[str, Any]]) -> dict[int, str]:
+    """Return {page_index: svg_text}. Multi-page export is a zip whose names embed the page name."""
+    b64 = (svg or {}).get("b64")
+    if not b64:
+        return {}
+    try:
+        raw = base64.b64decode(b64)
+    except Exception:  # noqa: BLE001
+        return {}
+    entries: list[tuple[str, str]] = []
+    if (svg or {}).get("isZip") or raw[:2] == b"PK":
+        try:
+            with zipfile.ZipFile(BytesIO(raw)) as zf:
+                for name in zf.namelist():
+                    if name.lower().endswith(".svg"):
+                        entries.append((name, zf.read(name).decode("utf-8", errors="replace")))
+        except Exception:  # noqa: BLE001
+            return {}
+    else:
+        entries.append((str((svg or {}).get("name") or "page.svg"), raw.decode("utf-8", errors="replace")))
+
+    result: dict[int, str] = {}
+    used: set[int] = set()
+    for idx, page in enumerate(pages):
+        name = str(page.get("name") or "")
+        for i, (fname, text) in enumerate(entries):
+            if i in used:
+                continue
+            # exported name looks like SCH_<schematic>_<n>-<pageName>_<date>.svg
+            if name and (f"-{name}_" in fname or fname.endswith(f"-{name}.svg")):
+                result[idx] = text
+                used.add(i)
+                break
+    # fall back to export order (same page order as the schematic pages)
+    if len(result) < len(pages):
+        ordered = sorted(entries, key=lambda e: int((re.search(r"_(\d+)-", e[0]) or re.search(r"(\d+)", e[0]) or [0, 0])[1]))
+        for idx, page in enumerate(pages):
+            if idx in result or idx >= len(ordered):
+                continue
+            if ordered[idx][0] in {entries[i][0] for i in used}:
+                continue
+            result[idx] = ordered[idx][1]
+            used.add(idx)
+    return result
+
+
+def _build_manifest(
+    pro: dict[str, Any],
+    project: Path,
+    value: dict[str, Any],
+    pages: list[dict[str, Any]],
+    erc: list[dict[str, Any]],
+) -> dict[str, Any]:
+    by_rule: dict[str, int] = {}
+    by_type: dict[str, int] = {}
+    for item in erc:
+        rule = str(item.get("rule") or "UNKNOWN")
+        typ = str(item.get("type") or "unknown")
+        by_rule[rule] = by_rule.get(rule, 0) + 1
+        by_type[typ] = by_type.get(typ, 0) + 1
+    validation = value.get("validation") or {}
+    return {
+        "schema": "boardblocks/eda-schematic/v2",
+        "generator": value.get("generator", "boardblocks/eda_schematic.js"),
+        "eda": {
+            "product": pro.get("product"),
+            "version": pro.get("version"),
+            "endpoint": pro.get("endpoint"),
+            "professional": pro.get("professional"),
+            "exe": pro.get("exe"),
+            "connected": pro.get("connected"),
+            "bridge_version": pro.get("bridge_version"),
+        },
+        "project_path": str(project),
+        "schematic_uuid": value.get("schematicUuid"),
+        "board_uuid": value.get("projectUuid"),
+        "stats": {
+            "total_components": value.get("totalComponents"),
+            "placed_count": value.get("totalPlaced"),
+            "missing_count": len(value.get("missing") or []),
+            "bom_qty_total": value.get("bomQtyTotal"),
+            "pages": len(pages),
+            "blocks": sum(len(p.get("blocks") or []) for p in pages),
+            "ports": value.get("ports"),
+            "power_flags": value.get("powerFlags"),
+            "wires": value.get("wires"),
+            "wires_readback": validation.get("wiresReadback"),
+            "segments_readback": validation.get("segmentsReadback"),
+            "duplicate_segments": len(validation.get("duplicateSegments") or []),
+        },
+        "pages": [
+            {
+                "name": p.get("name"),
+                "page_uuid": p.get("pageUuid"),
+                "count": p.get("count"),
+                "ports": p.get("ports"),
+                "power_flags": p.get("powerFlags"),
+                "wires": p.get("wires"),
+                "blocks": p.get("blocks"),
+                "refs": [c.get("ref") for c in (p.get("components") or [])],
+                "erc_count": len(p.get("erc") or []),
+            }
+            for p in pages
+        ],
+        "components": value.get("placement") or [],
+        "missing": value.get("missing") or [],
+        "unresolved_pins": value.get("unresolved") or [],
+        "net_conflicts": value.get("netConflicts") or [],
+        "failed_routes": value.get("failedRoutes") or [],
+        "validation": {
+            "block_overlaps": validation.get("blockOverlaps"),
+            "component_overlaps": validation.get("componentOverlaps"),
+            "clipped_components": validation.get("clippedComponents"),
+            "duplicate_segments": validation.get("duplicateSegments"),
+        },
+        "erc": {"total": len(erc), "by_type": by_type, "by_rule": by_rule},
+        "note": (
+            "Placement, block assignment and connectivity are derived only from "
+            "spec.design.components / spec.design.nets plus the JLCEDA Pro system library. "
+            "No fixed ref / MPN / coordinate table is used; unmatched parts are reported as missing."
+        ),
+    }
 
 
 def build(project_id: str, spec: dict[str, Any]) -> dict[str, Any]:
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", project_id or ""):
         return {"ok": False, "error": "invalid project id"}
+
+    pro = verify_professional()
+    if not pro.get("professional"):
+        return {
+            "ok": False,
+            "error": pro.get("error") or "EDA_NOT_PROFESSIONAL",
+            "detail": {
+                "product": pro.get("product"),
+                "version": pro.get("version"),
+                "endpoint": pro.get("endpoint"),
+                "exe": pro.get("exe"),
+                "note": "Only JLCEDA Pro (lceda-pro) is supported; the standard edition is refused.",
+            },
+        }
+
     dst = DESIGN_ROOT / project_id
     if dst.exists():
         shutil.rmtree(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(FIXTURE, dst)
     project = dst / "blink.eprj3"
-    opened = _run(["open", "--path", str(project).replace("\\", "/"), "--headless", "true"], timeout=60)
+    opened = _run(["open", "--path", str(project).replace("\\", "/"), "--headless", "true"], timeout=90)
     if not opened.get("ok"):
-        return {"ok": False, "error": "EDA_OPEN_FAILED", "detail": opened.get("error")}
+        return {"ok": False, "error": "EDA_OPEN_FAILED", "detail": opened.get("error"), "eda": pro}
     sid = opened["value"]["sessionId"]
     try:
-        data = _invoke(sid, _js(spec, str(project).replace("\\", "/")))
+        js = TEMPLATE.read_text(encoding="utf-8")
+        js = js.replace("__PROJECT__", json.dumps(str(project).replace("\\", "/")))
+        js = js.replace("__DESIGN__", json.dumps(spec.get("design", {}), ensure_ascii=False))
+        meta = {
+            "project_id": project_id,
+            "name": str(spec.get("mcu", {}).get("part") or project_id),
+            "description": str(spec.get("description") or ""),
+            "power": spec.get("power") or {},
+            "testpoints": spec.get("testpoints") or [],
+            "board": spec.get("board") or {},
+            "dry": bool(os.environ.get("BB_EDA_DRY")),
+        }
+        js = js.replace("__META__", json.dumps(meta, ensure_ascii=False))
+        data = _invoke(sid, js)
     finally:
-        _run(["session", "close", "--session", sid, "--destroy"], timeout=20)
+        _run(["session", "close", "--session", sid, "--destroy"], timeout=30)
+
     if not data.get("ok"):
-        return {"ok": False, "error": "EDA_SCHEMATIC_FAILED", "detail": data.get("error")}
+        return {
+            "ok": False,
+            "error": "EDA_SCHEMATIC_FAILED",
+            "detail": data.get("error"),
+            "eda": pro,
+        }
     value = data.get("value") or {}
-    svg_text = (value.get("svg") or {}).get("text")
-    if not svg_text:
-        return {"ok": False, "error": "EDA_SVG_EXPORT_FAILED", "components": value.get("comps")}
-    svg_path = dst / "eda_schematic.svg"
-    svg_path.write_text(svg_text, encoding="utf-8")
-    (dst / "eda_erc.json").write_text(json.dumps(value.get("drc"), ensure_ascii=False, indent=2), encoding="utf-8")
-    svg2 = value.get("svg2")
-    if svg2:
-        (dst / "eda_schematic_p2.svg").write_text(svg2, encoding="utf-8")
+    if value.get("dry"):
+        return {"ok": True, "dry": True, "eda": pro, **value}
+
+    pages = value.get("pages") or []
+    if not pages:
+        return {"ok": False, "error": "EDA_NO_PAGES", "value": value, "eda": pro}
+
+    svgs = _decode_svgs(value.get("svg") or {}, pages)
+    cleaned: list[dict[str, Any]] = []
+    for idx, page in enumerate(pages):
+        name = page.get("name") or f"P{idx + 1}"
+        svg_text = svgs.get(idx)
+        svg_path = dst / f"eda_{_safe(name)}.svg"
+        if svg_text:
+            svg_path.write_text(svg_text, encoding="utf-8")
+        (dst / f"eda_{_safe(name)}_erc.json").write_text(
+            json.dumps(page.get("erc") or [], ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        cleaned.append(
+            {
+                "name": name,
+                "index": idx,
+                "svg": svg_text or "",
+                "svg_path": str(svg_path) if svg_text else "",
+                "components": page.get("components") or [],
+                "count": page.get("count", len(page.get("components") or [])),
+                "ports": page.get("ports", 0),
+                "power_flags": page.get("powerFlags", 0),
+                "wires": page.get("wires", 0),
+                "blocks": page.get("blocks") or [],
+                "erc": page.get("erc") or [],
+            }
+        )
+    if not any(p["svg"] for p in cleaned):
+        return {"ok": False, "error": "EDA_SVG_EXPORT_FAILED", "value": value, "eda": pro}
+
+    erc_all = [item for page in pages for item in (page.get("erc") or [])]
+    manifest = _build_manifest(pro, project, value, cleaned, erc_all)
+    (dst / "eda_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    placed = [c for p in cleaned for c in p.get("components", [])]
     return {
         "ok": True,
-        "svg": svg_text,
-        "svg2": svg2,
-        "svg_path": str(svg_path),
+        "pages": cleaned,
+        "svg": cleaned[0]["svg"],
+        "svg2": cleaned[1]["svg"] if len(cleaned) > 1 else None,
+        "svg3": cleaned[2]["svg"] if len(cleaned) > 2 else None,
         "project_path": str(project),
-        "components": value.get("comps", []),
-        "page2_count": value.get("page2Count", 0),
-        "ports2": value.get("ports2", 0),
+        "components": placed,
+        "placed_count": value.get("totalPlaced", len(placed)),
+        "total_components": value.get("totalComponents", 0),
+        "bom_qty_total": value.get("bomQtyTotal", 0),
+        "missing": value.get("missing") or [],
+        "unresolved": value.get("unresolved") or [],
+        "net_conflicts": value.get("netConflicts") or [],
+        "failed_routes": value.get("failedRoutes") or [],
+        "ports": value.get("ports", 0),
+        "power_flags": value.get("powerFlags", 0),
         "wires": value.get("wires", 0),
-        "erc": value.get("drc"),
-        "erc2": value.get("drc2"),
-        "note": "Real lceda-pro schematic draft; library alternatives may be used when exact MPN is unavailable.",
+        "erc": erc_all,
+        "erc2": cleaned[1].get("erc") if len(cleaned) > 1 else None,
+        "erc3": cleaned[2].get("erc") if len(cleaned) > 2 else None,
+        "validation": value.get("validation") or {},
+        "manifest": manifest,
+        "eda": pro,
+        "log": value.get("log") or [],
     }

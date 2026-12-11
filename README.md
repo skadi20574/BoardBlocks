@@ -17,7 +17,7 @@
 
 ## P1 WebUI
 
-![BoardBlocks P1 · real lceda-pro schematic draft](docs/images/p1-eda.png)
+![BoardBlocks · data-driven JLCEDA Pro schematic](docs/images/p1-eda-engineer-p1.png)
 
 ```powershell
 python -m pip install -r requirements.txt
@@ -37,12 +37,14 @@ python run.py
   - 示例型号不是用户约束：模型可以选择别的显示/RTC，库核对只对实际 BOM 负责
 - 查阅手册：真实下载 datasheet PDF，抽取页数/事实，写入 `datasheet_facts.json`
 - 原理图：生成逻辑 `schematic.netlist.json`、可读网络视图 `schematic.svg`、设计检查
-- **真实嘉立创 EDA 原理图草稿**：`eda_schematic.svg` + `eda_erc.json` + `eda_manifest.json`
-  - 真实调用 `lceda-pro` 创建原理图页、放置库器件、加电源/地标记、连关键网络并导出 SVG
-  - 当前核心器件：8051 MCU、DS1302、LCM1602；示例工程使用 `STC89C51RC` 作为 `AT89C51` 的库替代
-  - 第二页已加入外围器件：Y1/C3/C4 晶振电容、R1/C5 复位、SW1 按键、Q1/D1/D2 蜂鸣器/LED、F1/J1 电源入口、J2 ISP
-  - 核心页 8 条关键连线使用独立通道，避免共用中点重叠
-  - 外围页目前是**器件放置 + 23 个网络端口**，不是完整布线；完整全板连线/手工编辑是下一阶段
+- **真实嘉立创 EDA 专业版原理图**：`eda_schematic.svg` + `eda_schematic_p2.svg` + `eda_erc.json` + `eda_manifest.json`
+  - 数据驱动：只读取 `design.components` / `design.nets`，无固定 ref、固定型号、固定坐标表；匹配失败进入 `missing`，不做错误替换
+  - 真实 EDA 专业版校验：`JLCEDA Pro 4.1.126`，`endpoint=JLCEDAPro...`；标准版会被拒绝
+  - 测试项目：29 个 BOM 器件，放置 28 个；`U1 AT89C51-24PU` 系统库无此型号，按规则报告 missing
+  - 2 页、8 个分块、38 个网络端口、30 段连线、29 个电源/地标志
+  - 分块：POWER、RTC/CLOCK、OUTPUT、DISPLAY、TEST POINTS、MCU/CLOCK/RESET、INPUT、INTERFACE/DEBUG
+  - 验证：分块框重叠 0、器件重叠 0、裁切 0、重复共线段 0；真实 ERC 29 条 warning（0 error/fatal）
+  - 复杂/跨块网络用网络端口，块内两引脚网络尝试短线，避免长线共用通道
 - 对话框下方运行状态条：模型 / 推理档位 / 轮次 / 步骤 / tok/s / token / 缓存命中 / 上下文估算
 - “本轮权限” popover：项目读写、EDA 探测、EDA 写入、模型 API、网络、安装、下载
 - DeepSeek / OpenAI-compatible 模型设置
@@ -77,7 +79,9 @@ python run.py
 
 ## 当前边界
 
-P1 现在已经有一张**真实由 `lceda-pro` 生成并导出的两页原理图草稿**：核心页 3 个库器件 + 8 条关键连线；外围页 12 个外围器件 + 23 个网络端口；真实 EDA ERC 返回。但它仍不是完整全板原理图：BOM 尚有 C1/C2/R2/R3/R4/D3/BT1/测试点/其余按键未画入，外围页也尚未完整布线。手工编辑和完整 ERC/DRC/Gerber 是下一阶段。
+现在已有一张**真实由嘉立创 EDA 专业版生成并导出的两页原理图**：29 个 BOM 器件中放置 28 个，2 页、8 个分块、38 个网络端口、30 段连线。唯一缺失是 `U1 AT89C51-24PU`——系统库没有该精确型号，按“不错误替换”规则报告 missing，需要用户上传/创建符号或确认替代料。
+
+它仍不是可直接投产的完整原理图：`U1` 缺失导致 MCU 侧网络端点为端口占位；ERC 有 29 条真实 warning（端口锚点、通用符号、未使用引脚），没有 error/fatal；手工编辑和完整 ERC/DRC/Gerber 是下一阶段。
 
 库核对目前是**警告 + 询问**：缺料会显示候选/缺失并提示用户，但不会强行阻断流程。下一步把它升级为必须确认的阻塞门，并支持在 WebUI 里选择替代料或上传封装/引脚定义。
 

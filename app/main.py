@@ -357,66 +357,49 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
         if live["spec"].get("design") and until_stage in {None, "schematic", "pcb", "fab", "bringup"}:
             eda_result = await asyncio.to_thread(eda_schematic.build, project_id, live["spec"])
             if eda_result.get("ok"):
-                artifacts.setdefault("schematic", []).insert(
-                    0,
-                    _artifact(
-                        "eda_schematic_svg",
-                        "eda_schematic.svg",
-                        "svg",
-                        eda_result["svg"],
-                        "嘉立创 EDA 真实导出的原理图草稿；不是 Python 绘制的替代图。",
-                    ),
-                )
-                artifacts["schematic"].insert(
-                    1,
+                pages = eda_result.get("pages") or []
+                new_artifacts = []
+                for idx, page in enumerate(pages):
+                    aid = "eda_schematic_svg" if idx == 0 else f"eda_schematic_p{idx + 1}_svg"
+                    fname = "eda_schematic.svg" if idx == 0 else f"eda_schematic_p{idx + 1}.svg"
+                    new_artifacts.append(
+                        _artifact(
+                            aid,
+                            fname,
+                            "svg",
+                            page.get("svg"),
+                            f"嘉立创 EDA 真实导出：{page.get('name')} 页；分块框选 + 网络端口。",
+                        )
+                    )
+                new_artifacts.append(
                     _artifact(
                         "eda_erc",
                         "eda_erc.json",
                         "json",
                         eda_result.get("erc") or [],
                         "嘉立创 EDA sch_Drc.check 真实返回值。",
-                    ),
-                )
-                if eda_result.get("svg2"):
-                    artifacts["schematic"].insert(
-                        2,
-                        _artifact(
-                            "eda_schematic_p2_svg",
-                            "eda_schematic_p2.svg",
-                            "svg",
-                            eda_result["svg2"],
-                            "嘉立创 EDA 两页总览：核心页 + 外围页（外围页当前是器件放置/网络端口草稿，尚未完整布线）。",
-                        ),
                     )
-                artifacts["schematic"].append(
+                )
+                new_artifacts.append(
                     _artifact(
                         "eda_manifest",
                         "eda_manifest.json",
                         "json",
-                        {
-                            "project_path": eda_result.get("project_path"),
-                            "components": eda_result.get("components"),
-                            "peripheral_count": eda_result.get("page2_count", 0),
-                            "ports2": eda_result.get("ports2", 0),
-                            "wires": eda_result.get("wires", 0),
-                            "note": eda_result.get("note"),
-                        },
-                        "真实 EDA 工程与器件放置清单。",
+                        eda_result.get("manifest") or {},
+                        "真实 EDA 工程、分页、器件与缺失清单。",
                     )
                 )
-                comps = eda_result.get("components") or []
+                artifacts["schematic"][0:0] = new_artifacts
+                missing = eda_result.get("missing") or []
                 live.setdefault("messages", []).append(
                     {
                         "role": "assistant",
                         "content": (
-                            "嘉立创 EDA 已生成真实原理图草稿："
-                            + "；".join(
-                                f"{c.get('ref')} {c.get('match')} ({c.get('supplierId')})"
-                                for c in comps
-                                if c.get("match")
-                            )
-                            + f"。核心页连线 {eda_result.get('wires', 0)} 条，外围页器件 {eda_result.get('page2_count', 0)} 个；"
-                            + f"EDA ERC 返回 {len(eda_result.get('erc') or [])} 条；见 eda_schematic.svg / eda_schematic_p2.svg / eda_erc.json。"
+                            f"嘉立创 EDA 已生成真实原理图：{eda_result.get('placed_count', 0)}/"
+                            f"{eda_result.get('total_components', 0)} 个 BOM 器件，"
+                            f"{len(pages)} 页，{eda_result.get('ports', 0)} 个网络端口。"
+                            + (f"库中未找到：{', '.join(str(m.get('ref')) for m in missing[:8])}。" if missing else "")
+                            + f" EDA ERC 返回 {len(eda_result.get('erc') or [])} 条；见 eda_schematic*.svg / eda_manifest.json。"
                         ),
                         "at": now_iso(),
                         "provider": "lceda-pro",
@@ -447,10 +430,14 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
         # a tool call, not a model guess: missing / alternative results are
         # written into the sourcing stage for the user to confirm.
         design_components = live["spec"].get("design", {}).get("components", [])
+        # Pick the critical parts by category/family, never by a fixed ref list.
         critical = [
             c
             for c in design_components
-            if str(c.get("category", "")).lower() in {"mcu", "rtc", "display"} or str(c.get("ref")) in {"U1", "U2", "U3"}
+            if any(
+                key in str(c.get("category", "")).lower() + " " + str(c.get("mpn", "")).lower()
+                for key in ("mcu", "主控", "单片机", "rtc", "实时时钟", "clock", "显示", "lcd", "oled", "display")
+            )
         ][:4]
         if critical:
             lib = await asyncio.to_thread(eda_library.check_parts, critical)
