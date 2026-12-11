@@ -348,6 +348,263 @@ def _pending_mcu(
     }
 
 
+def preflight_netlist(spec: dict[str, Any]) -> dict[str, Any]:
+    """Check a design netlist before touching the EDA.
+
+    A pin belongs to exactly one net.  Keeping the first assignment (the old
+    behaviour) silently changes the electrical design and can hide a real short,
+    so the generator refuses such a spec unless the caller explicitly opts into
+    a diagnostic build.
+    """
+    design = spec.get("design") or {}
+    nets = design.get("nets") or []
+    assignments: dict[str, list[str]] = {}
+    net_pin_count: dict[str, int] = {}
+    invalid: list[dict[str, Any]] = []
+    duplicate_pins: list[dict[str, Any]] = []
+    for net in nets:
+        if not isinstance(net, dict):
+            invalid.append({"net": "", "pin": "", "reason": "net is not an object"})
+            continue
+        name = str(net.get("name") or "").strip()
+        if not name:
+            invalid.append({"net": "", "pin": "", "reason": "net has no name"})
+            continue
+        seen: set[str] = set()
+        count = 0
+        for raw in net.get("pins") or []:
+            text = str(raw or "").strip()
+            ref, sep, pin = text.rpartition(".")
+            ref, pin = ref.strip(), pin.strip()
+            if not sep or not ref or not pin:
+                invalid.append({"net": name, "pin": text, "reason": "expected REF.PIN"})
+                continue
+            token = f"{ref}.{pin}"
+            if token in seen:
+                duplicate_pins.append({"net": name, "pin": token})
+                continue
+            seen.add(token)
+            count += 1
+            assignments.setdefault(token, [])
+            if name not in assignments[token]:
+                assignments[token].append(name)
+        net_pin_count[name] = count
+    conflicts = [
+        {
+            "ref": token.rsplit(".", 1)[0],
+            "pin": token.rsplit(".", 1)[1],
+            "token": token,
+            "nets": names,
+        }
+        for token, names in sorted(assignments.items())
+        if len(names) > 1
+    ]
+    single_pins: dict[str, list[str]] = {name: [] for name in net_pin_count}
+    for token, names in assignments.items():
+        if len(names) == 1:
+            single_pins[names[0]].append(token)
+    single_pin_nets = [
+        {"net": name, "pins": pins}
+        for name, pins in single_pins.items()
+        if len(pins) < 2
+    ]
+    return {
+        "schema": "boardblocks/eda-netlist-preflight/v1",
+        "ok": not conflicts and not invalid,
+        "net_conflicts": conflicts,
+        "invalid_pins": invalid,
+        "duplicate_pins": duplicate_pins,
+        "single_pin_nets": single_pin_nets,
+        "nets": len(nets),
+        "pins": len(assignments),
+        "hint": (
+            "Every REF.PIN may appear in exactly one net. Re-plan the netlist "
+            "(model or user correction) instead of keeping the first net; the "
+            "generator never silently drops a conflicting pin."
+        ),
+    }
+
+
+def _rect_box(item: dict[str, Any]) -> dict[str, float]:
+    left = float(item.get("left") or 0)
+    top = float(item.get("top") or 0)
+    width = float(item.get("width") or 0)
+    height = float(item.get("height") or 0)
+    return {"minX": left, "maxX": left + width, "minY": top - height, "maxY": top}
+
+
+def _box_inside(inner: dict[str, float], outer: dict[str, float], tol: float = 1.0) -> bool:
+    return (
+        inner["minX"] >= outer["minX"] - tol
+        and inner["maxX"] <= outer["maxX"] + tol
+        and inner["minY"] >= outer["minY"] - tol
+        and inner["maxY"] <= outer["maxY"] + tol
+    )
+
+
+def _boxes_overlap(a: dict[str, float], b: dict[str, float], pad: float = 0.5) -> bool:
+    return (
+        a["minX"] < b["maxX"] - pad
+        and a["maxX"] > b["minX"] + pad
+        and a["minY"] < b["maxY"] - pad
+        and a["maxY"] > b["minY"] + pad
+    )
+
+
+def frame_readback_report(value: dict[str, Any], pages: list[dict[str, Any]]) -> dict[str, Any]:
+    """Verify block frames from the rectangles read back out of the EDA.
+
+    The manifest used to trust creation return values, which is exactly how a
+    page could show fewer frames than blocks.  This check is independent of the
+    JS creation loop: it compares the planned frames with ``getAll`` readback,
+    checks overlap, and checks every component / label / no-connect flag is
+    inside a real frame.
+    """
+    plan = value.get("framePlan")
+    js_validation = value.get("frameValidation")
+    reported = js_validation if isinstance(js_validation, dict) and "ok" in js_validation else {}
+    if not isinstance(plan, list):
+        plan = value.get("frameRects") or []
+    actual = value.get("frameRects") or []
+    containment = value.get("frameContainment") or []
+    page_reports: list[dict[str, Any]] = []
+    missing: list[dict[str, Any]] = []
+    extra: list[dict[str, Any]] = []
+    overlaps: list[dict[str, Any]] = []
+    unframed = [dict(x) for x in containment if isinstance(x, dict) and not x.get("inside")]
+    expected_total = 0
+    actual_total = 0
+    for page in pages:
+        name = str(page.get("name") or "")
+        expected_keys = [str(b.get("key") or "") for b in (page.get("blocks") or [])]
+        expected_total += len(expected_keys)
+        page_plan = [f for f in plan if str(f.get("page") or "") == name]
+        page_actual = [f for f in actual if str(f.get("page") or "") == name]
+        actual_total += len(page_actual)
+        by_key = {str(f.get("key") or ""): f for f in page_actual if f.get("key")}
+        page_missing = [k for k in expected_keys if k not in by_key]
+        page_extra = [str(f.get("key") or "") for f in page_actual if str(f.get("key") or "") not in expected_keys]
+        page_overlaps = []
+        for i, a in enumerate(page_actual):
+            for b in page_actual[i + 1:]:
+                if _boxes_overlap(_rect_box(a), _rect_box(b)):
+                    page_overlaps.append({"a": a.get("key"), "b": b.get("key")})
+        page_outside = [
+            f.get("key")
+            for f in page_actual
+            if not _box_inside(
+                _rect_box(f),
+                {"minX": 0, "maxX": 1170, "minY": 0, "maxY": 825},
+                0,
+            )
+        ]
+        page_containment = [x for x in containment if str(x.get("page") or "") == name]
+        page_unframed = [x for x in page_containment if not x.get("inside")]
+        for item in page_missing:
+            missing.append({"page": name, "key": item})
+        for item in page_extra:
+            extra.append({"page": name, "key": item})
+        for item in page_overlaps:
+            overlaps.append({"page": name, **item})
+        page_reports.append(
+            {
+                "page": name,
+                "expected_blocks": len(expected_keys),
+                "planned_frames": len(page_plan),
+                "readback_frames": len(page_actual),
+                "missing": page_missing,
+                "extra": page_extra,
+                "overlaps": page_overlaps,
+                "outside_page": page_outside,
+                "unframed": page_unframed,
+                "ok": not page_missing and not page_extra and not page_overlaps and not page_outside and not page_unframed,
+            }
+        )
+    ok = (
+        not missing
+        and not extra
+        and not overlaps
+        and not unframed
+        and all(p["ok"] for p in page_reports)
+        and (expected_total == actual_total)
+    )
+    # A JS-side explicit failure always wins.
+    if reported and reported.get("ok") is False:
+        ok = False
+    return {
+        "schema": "boardblocks/eda-frame-readback/v1",
+        "ok": ok,
+        "pages": page_reports,
+        "missing": missing,
+        "extra": extra,
+        "overlaps": overlaps,
+        "unframed": unframed,
+        "planned_frames": expected_total,
+        "readback_frames": actual_total,
+        "error": None if ok else "FRAME_MISSING",
+        "detail": (
+            "Block frames are verified with sch_PrimitiveRectangle.getAll(); "
+            "a creation return value alone is not accepted."
+        ),
+        "js_validation": reported or None,
+    }
+
+
+def title_readback_report(value: dict[str, Any], pages: list[dict[str, Any]], meta: dict[str, Any]) -> dict[str, Any]:
+    """Check the schematic-name cell really left the default ``SchematicN``."""
+    rows = value.get("titleBlockReadback") or []
+    schematic_name = str(value.get("schematicName") or "").strip()
+    defaults = {"", "Schematic1", "Schematic2", "Schematic3", "Schematic"}
+    page_rows: list[dict[str, Any]] = []
+    problems: list[dict[str, Any]] = []
+    for page in pages:
+        name = str(page.get("name") or "")
+        row = next((r for r in rows if str(r.get("page") or "") == name), None)
+        if not row:
+            problems.append({"page": name, "reason": "no title-block readback"})
+            page_rows.append({"page": name, "ok": False, "reason": "no title-block readback"})
+            continue
+        values = row.get("values") or {}
+        shown = str(values.get("@Schematic Name") or "").strip()
+        page_ok = bool(shown) and shown not in defaults and (not schematic_name or shown == schematic_name)
+        if not page_ok:
+            problems.append(
+                {
+                    "page": name,
+                    "schematic_cell": shown,
+                    "schematic_name": schematic_name,
+                    "reason": "title block still shows a default schematic name",
+                }
+            )
+        page_rows.append(
+            {
+                "page": name,
+                "ok": page_ok,
+                "schematic_cell": shown,
+                "board_cell": str(values.get("@Board Name") or ""),
+                "name_cell": str(values.get("Name") or ""),
+                "page_cell": str(values.get("@Page Name") or ""),
+                "page_no": values.get("@Page No"),
+                "page_count": values.get("@Page Count"),
+                "version": str(values.get("Version") or ""),
+            }
+        )
+    ok = bool(rows) and not problems
+    return {
+        "schema": "boardblocks/eda-title-readback/v1",
+        "ok": ok,
+        "schematic_name": schematic_name,
+        "expected_title": str(meta.get("title") or ""),
+        "pages": page_rows,
+        "problems": problems,
+        "error": None if ok else "TITLE_BLOCK_UNRESOLVED",
+        "detail": (
+            "The @Schematic Name cell is bound to the real schematic document "
+            "name; it is verified by reading getSchematicPageInfo() back."
+        ),
+    }
+
+
 def _build_manifest(
     pro: dict[str, Any],
     project: Path,
@@ -355,6 +612,10 @@ def _build_manifest(
     pages: list[dict[str, Any]],
     erc: list[dict[str, Any]],
     meta: dict[str, Any],
+    frame_report: dict[str, Any] | None = None,
+    title_report: dict[str, Any] | None = None,
+    preflight: dict[str, Any] | None = None,
+    electrical_pass: bool | None = None,
 ) -> dict[str, Any]:
     by_rule: dict[str, int] = {}
     by_type: dict[str, int] = {}
@@ -369,6 +630,9 @@ def _build_manifest(
     erc_summary = value.get("ercSummary") or {}
     frames = value.get("frameRects") or []
     blocks = [b for page in pages for b in (page.get("blocks") or [])]
+    frame_count = len(frames)
+    frame_missing = len((frame_report or {}).get("missing") or [])
+    unframed = len((frame_report or {}).get("unframed") or [])
     stats = {
         "total_components": value.get("totalComponents"),
         "placed_count": value.get("totalPlaced"),
@@ -392,6 +656,13 @@ def _build_manifest(
         "duplicate_segments": len(validation.get("duplicateSegments") or []),
         "unresolved_pins": len(value.get("unresolved") or []),
         "net_conflicts": len(value.get("netConflicts") or []),
+        "frames_readback": frame_count,
+        "frame_missing": frame_missing,
+        "unframed_objects": unframed,
+        "label_min_distance": (connectivity.get("labelMinDistance") if connectivity.get("labelMinDistance") is not None else None),
+        "labels_at_pin": connectivity.get("labelsAtPin"),
+        "title_readback_ok": bool((title_report or {}).get("ok")) if title_report else None,
+        "electrical_pass": bool(electrical_pass) if electrical_pass is not None else None,
     }
     return {
         "schema": "boardblocks/eda-schematic/v3",
@@ -434,6 +705,11 @@ def _build_manifest(
             for p in pages
         ],
         "frames": frames,
+        "frame_plan": value.get("framePlan") or [],
+        "frame_validation": frame_report or value.get("frameValidation") or {},
+        "title_blocks": title_report or {},
+        "preflight": preflight or {},
+        "electrical_pass": bool(electrical_pass) if electrical_pass is not None else bool(value.get("netCheck", {}).get("pass")),
         "components": value.get("placement") or [],
         "missing": value.get("missing") or [],
         "pending_mcu": value.get("pendingMcu") or None,
@@ -452,6 +728,8 @@ def _build_manifest(
             "label_conflicts": connectivity.get("labelConflicts") or [],
             "pin_mismatch": validation.get("pinMismatch") or [],
             "net_check": net_check,
+            "frame_readback": frame_report or value.get("frameValidation") or {},
+            "title_block_readback": title_report or {},
         },
         "connectivity": {
             "direct_nets": connectivity.get("directNets") or [],
@@ -481,18 +759,46 @@ def _build_manifest(
     }
 
 
-def build(project_id: str, spec: dict[str, Any], choice: dict[str, Any] | str | None = None) -> dict[str, Any]:
+def build(
+    project_id: str,
+    spec: dict[str, Any],
+    choice: dict[str, Any] | str | None = None,
+    allow_conflicts: bool = False,
+) -> dict[str, Any]:
     """Generate the real JLCEDA Pro schematic for ``spec``.
 
     ``choice`` is the MCU confirmation payload from the UI (see
     :func:`mcu_choice_contract`).  A selection already stored in
     ``spec.mcu.selection`` / ``spec.mcu.confirmed`` is honoured as well, so a UI
     can either PATCH the project spec or pass ``choice`` explicitly.
+
+    ``allow_conflicts`` is an explicit diagnostic escape hatch: the build still
+    produces a schematic but reports ``electrical_pass=False`` and a failed
+    net check.  The default is to refuse a netlist where one pin belongs to more
+    than one net, because keeping the first assignment would silently change the
+    design.
     """
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", project_id or ""):
         return {"ok": False, "error": "invalid project id"}
 
     spec = copy.deepcopy(spec)
+    preflight = preflight_netlist(spec)
+    if preflight["invalid_pins"]:
+        return {
+            "ok": False,
+            "error": "INVALID_NETLIST",
+            "preflight": preflight,
+            "detail": preflight["hint"],
+        }
+    if preflight["net_conflicts"] and not allow_conflicts:
+        return {
+            "ok": False,
+            "error": "NET_CONFLICT",
+            "net_conflicts": preflight["net_conflicts"],
+            "preflight": preflight,
+            "detail": preflight["hint"],
+            "action": "replan_netlist",
+        }
     applied_choice: dict[str, Any] | None = None
     explicit = choice or _choice_from_spec(spec)
     if explicit:
@@ -555,6 +861,8 @@ def build(project_id: str, spec: dict[str, Any], choice: dict[str, Any] | str | 
         "board": board,
         "dry": bool(os.environ.get("BB_EDA_DRY")),
         "layout_only": bool(os.environ.get("BB_EDA_LAYOUT")),
+        "allow_conflicts": bool(allow_conflicts),
+        "net_conflicts": preflight["net_conflicts"],
     }
 
     # The fixture carries the old demo name/schematic in its project metadata.
@@ -647,12 +955,35 @@ def build(project_id: str, spec: dict[str, Any], choice: dict[str, Any] | str | 
         )
 
     erc_all = [item for page in pages for item in (page.get("erc") or [])]
-    manifest = _build_manifest(pro, project, value, cleaned, erc_all, meta)
+    frame_report = frame_readback_report(value, cleaned)
+    title_report = title_readback_report(value, cleaned, meta)
+    (dst / "eda_frame_readback.json").write_text(
+        json.dumps(frame_report, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (dst / "eda_title_readback.json").write_text(
+        json.dumps(title_report, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    net_check = value.get("netCheck") or {}
+    net_conflicts = value.get("netConflicts") or []
+    erc_summary = value.get("ercSummary") or {}
+    erc_errors = int(erc_summary.get("error") or 0) + int(erc_summary.get("fatal") or 0)
+    electrical_pass = bool(net_check.get("pass")) and erc_errors == 0 and not net_conflicts
+    manifest = _build_manifest(
+        pro,
+        project,
+        value,
+        cleaned,
+        erc_all,
+        meta,
+        frame_report=frame_report,
+        title_report=title_report,
+        preflight=preflight,
+        electrical_pass=electrical_pass,
+    )
     (dst / "eda_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
     placed = [c for p in cleaned for c in p.get("components", [])]
-    return {
-        "ok": True,
+    base = {
         "title": title,
         "board_name": board_name,
         "version": version,
@@ -671,7 +1002,8 @@ def build(project_id: str, spec: dict[str, Any], choice: dict[str, Any] | str | 
         "missing": missing,
         "pending_mcu": pending_mcu,
         "unresolved": value.get("unresolved") or [],
-        "net_conflicts": value.get("netConflicts") or [],
+        "net_conflicts": net_conflicts,
+        "preflight": preflight,
         "failed_routes": value.get("failedRoutes") or [],
         "ports": value.get("ports", 0),
         "labels": value.get("labels", value.get("ports", 0)),
@@ -682,19 +1014,59 @@ def build(project_id: str, spec: dict[str, Any], choice: dict[str, Any] | str | 
         "erc2": cleaned[1].get("erc") if len(cleaned) > 1 else None,
         "erc3": cleaned[2].get("erc") if len(cleaned) > 2 else None,
         "validation": value.get("validation") or {},
-        "net_check": value.get("netCheck") or {},
-        "erc_summary": value.get("ercSummary") or {},
+        "frame_validation": frame_report,
+        "title_blocks": title_report,
+        "net_check": net_check,
+        "erc_summary": erc_summary,
         "no_connect": value.get("noConnect") or [],
         "units": value.get("units") or [],
         "frames": value.get("frameRects") or [],
+        "frame_plan": value.get("framePlan") or [],
         "instances_placed": value.get("instancesPlaced", len(placed)),
         "bom_refs_placed": value.get("bomRefsPlaced") or [],
         "bom_refs_missing": value.get("bomRefsMissing") or [],
         "direct_net_count": (value.get("connectivity") or {}).get("directNetCount", 0),
         "single_pin_nets": (value.get("connectivity") or {}).get("singlePinNets") or [],
-        "placed_count": value.get("totalPlaced", len(placed)),
+        "electrical_pass": electrical_pass,
         "manifest": manifest,
         "environment": value.get("environment"),
         "eda": pro,
         "log": value.get("log") or [],
+    }
+    if not frame_report["ok"]:
+        return {
+            **base,
+            "ok": False,
+            "error": "FRAME_MISSING",
+            "detail": (
+                "The frame count/geometry read back from the EDA does not match "
+                "the block plan; a creation return value is not accepted as proof."
+            ),
+        }
+    if not title_report["ok"]:
+        return {
+            **base,
+            "ok": False,
+            "error": "TITLE_BLOCK_UNRESOLVED",
+            "detail": "The title block still shows a default schematic name.",
+        }
+    net_blocked = (not net_check.get("pass")) and not (allow_conflicts and net_conflicts)
+    if net_blocked:
+        return {
+            **base,
+            "ok": False,
+            "error": "NET_CHECK_FAILED",
+            "detail": "The EDA netlist readback does not match the planned connectivity.",
+        }
+    if erc_errors:
+        return {
+            **base,
+            "ok": False,
+            "error": "ERC_FAILED",
+            "detail": f"EDA ERC reported {erc_errors} error/fatal item(s).",
+        }
+    return {
+        **base,
+        "ok": True,
+        "status": "conflict_diagnostic" if net_conflicts else "pass",
     }

@@ -93,7 +93,58 @@ def _clean_text(s: str) -> str:
     return re.sub(r"\s+", " ", s or "").strip()
 
 
+def _mentions(text: str, *words: str) -> bool:
+    """ASCII words match as whole tokens (so OLED never counts as LED)."""
+    low = text.lower()
+    for word in words:
+        if not word:
+            continue
+        if word.isascii():
+            if re.search(r"(?<![a-z])" + re.escape(word) + r"(?![a-z])", low):
+                return True
+        elif word in low:
+            return True
+    return False
+
+
+def _requested_io(text: str, voltage: str) -> list[dict[str, Any]]:
+    """Only the peripherals the user actually named.
+
+    The fallback must not invent a screen / RTC / keys / buzzer / LED.  It also
+    does not guess a part number or pin: those need a model plan / datasheet.
+    """
+    out: list[dict[str, Any]] = []
+
+    def add(device: str, interface: str, notes: str) -> None:
+        if any(item["device"] == device for item in out):
+            return
+        out.append(
+            {
+                "device": device,
+                "interface": interface,
+                "voltage": voltage,
+                "pins": [],
+                "notes": notes + "；型号与引脚待模型 plan / datasheet 确认，fallback 不指定具体器件。",
+            }
+        )
+
+    if _mentions(text, "oled", "lcd", "屏幕", "显示", "数码管"):
+        add("显示模块", "待模型确认", "用户明确要求显示")
+    if _mentions(text, "温湿度", "sht", "传感器", "sensor"):
+        add("传感器", "待模型确认", "用户明确要求传感器")
+    if _mentions(text, "rtc", "ds1302", "实时时钟", "万年历", "时钟芯片"):
+        add("RTC 时间基准", "待模型确认", "用户要求时间/日历功能")
+    if _mentions(text, "蜂鸣器", "buzzer", "报警", "beep"):
+        add("蜂鸣器", "GPIO", "用户明确要求蜂鸣器")
+    if _mentions(text, "led", "指示灯", "状态灯"):
+        add("状态 LED", "GPIO", "用户明确要求 LED")
+    if _mentions(text, "按键", "button", "key", "轻触"):
+        add("用户按键", "GPIO", "用户明确要求按键")
+    return out
+
+
 def _parse_8051_spec(text: str, width: float, height: float, layers: int) -> dict[str, Any]:
+    io = _requested_io(text, "5V")
     return {
         "description": text,
         "mcu": {
@@ -106,43 +157,8 @@ def _parse_8051_spec(text: str, width: float, height: float, layers: int) -> dic
             "datasheet_url": "https://www.microchip.com/en-us/product/AT89C51",
             "reason": "用户指定 8051 主控；5V 器件，需要晶振、复位、EA 与编程接口。",
         },
-        "io": [
-            {
-                "device": "DS1302 RTC",
-                "interface": "3-wire",
-                "voltage": "5V",
-                "pins": ["P3.5/CE", "P3.6/IO", "P3.7/SCLK"],
-                "notes": "万年历/闹钟时间基准；32.768kHz 晶振。",
-            },
-            {
-                "device": "LCD1602",
-                "interface": "并行 4-bit",
-                "voltage": "5V",
-                "pins": ["P0.4-D4", "P0.5-D5", "P0.6-D6", "P0.7-D7", "P2.2/RS", "P2.3/E"],
-                "notes": "显示时间/闹钟/秒表；对比度电位器。",
-            },
-            {
-                "device": "按键 ×4",
-                "interface": "GPIO",
-                "voltage": "5V",
-                "pins": ["P1.0", "P1.1", "P1.2", "P1.3"],
-                "notes": "设置/加/减/模式；10k 上拉。",
-            },
-            {
-                "device": "有源蜂鸣器",
-                "interface": "GPIO",
-                "voltage": "5V",
-                "pins": ["P2.0"],
-                "notes": "闹钟/按键提示；低边三极管驱动。",
-            },
-            {
-                "device": "状态 LED",
-                "interface": "GPIO",
-                "voltage": "5V",
-                "pins": ["P2.1"],
-                "notes": "运行指示。",
-            },
-        ],
+        "io": io,
+        "plan_status": "NEEDS_MODEL_PLAN",
         "board": {
             "width": width,
             "height": height,
@@ -163,18 +179,15 @@ def _parse_8051_spec(text: str, width: float, height: float, layers: int) -> dic
         "power": {
             "input": "USB-C 5V",
             "rails": [
-                {"name": "5V", "source": "USB-C VBUS → 保险丝", "load": "AT89C51 / LCD1602 / DS1302 / 蜂鸣器", "budget": "500mA"},
+                {"name": "5V", "source": "USB-C VBUS → 保险丝", "load": "AT89C51 + 用户明确要求的外设", "budget": "500mA"},
             ],
             "protection": ["自恢复保险丝 500mA", "TVS/ESD", "晶振/复位走线短"],
-            "decoupling": ["10uF + 100nF 每个电源入口", "100nF 每个 MCU 电源脚", "DS1302/LCD 就近 100nF"],
+            "decoupling": ["10uF + 100nF 每个电源入口", "100nF 每个 MCU 电源脚"],
         },
         "testpoints": [
             {"id": "TP1", "net": "VBUS", "expected": "5.0V", "purpose": "输入电源"},
             {"id": "TP2", "net": "GND", "expected": "0V", "purpose": "地参考"},
             {"id": "TP3", "net": "RST", "expected": "5V 复位释放", "purpose": "复位"},
-            {"id": "TP4", "net": "DS1302_CLK", "expected": "时钟脉冲", "purpose": "RTC 时钟"},
-            {"id": "TP5", "net": "DS1302_IO", "expected": "数据", "purpose": "RTC 数据"},
-            {"id": "TP6", "net": "DS1302_CE", "expected": "片选", "purpose": "RTC 片选"},
         ],
     }
 
@@ -213,81 +226,13 @@ def parse_spec(description: str) -> dict[str, Any]:
             "reason": "模组集成度高，USB/下载/无线齐全，适合桌面设备与第一块验证板。",
         }
 
-    io: list[dict[str, Any]] = []
-    if any(k in low for k in ("oled", "屏幕", "显示")):
-        io.append(
-            {
-                "device": "I2C OLED",
-                "interface": "I2C",
-                "voltage": "3.3V",
-                "pins": ["IO4/SCL", "IO5/SDA"],
-                "address": "0x3C",
-                "notes": "4.7k 上拉；预留 0Ω 跳线隔离总线。",
-            }
-        )
-    if any(k in low for k in ("温湿度", "sht", "传感器")):
-        io.append(
-            {
-                "device": "SHT30 温湿度",
-                "interface": "I2C",
-                "voltage": "3.3V",
-                "pins": ["IO4/SCL", "IO5/SDA"],
-                "address": "0x44",
-                "notes": "与 OLED 共总线，地址不冲突。",
-            }
-        )
-    if any(k in low for k in ("蜂鸣器", "buzzer", "报警")):
-        io.append(
-            {
-                "device": "有源蜂鸣器",
-                "interface": "GPIO",
-                "voltage": "3.3V",
-                "pins": ["IO6"],
-                "notes": "低电平触发；三极管低边驱动，预留续流二极管。",
-            }
-        )
-    if any(k in low for k in ("led", "指示")):
-        io.append(
-            {
-                "device": "状态 LED",
-                "interface": "GPIO",
-                "voltage": "3.3V",
-                "pins": ["IO7"],
-                "notes": "1k 限流；低电平点亮。",
-            }
-        )
-    if any(k in low for k in ("按键", "button", "key")):
-        io.append(
-            {
-                "device": "用户按键 ×2",
-                "interface": "GPIO",
-                "voltage": "3.3V",
-                "pins": ["IO8", "IO9"],
-                "notes": "10k 上拉 + 100nF 去抖；按下接地。",
-            }
-        )
-    if not io:
-        io = [
-            {
-                "device": "I2C 扩展接口",
-                "interface": "I2C",
-                "voltage": "3.3V",
-                "pins": ["IO4/SCL", "IO5/SDA"],
-                "notes": "通用扩展；预留上拉和 0Ω。",
-            },
-            {
-                "device": "状态 LED",
-                "interface": "GPIO",
-                "voltage": "3.3V",
-                "pins": ["IO7"],
-                "notes": "1k 限流。",
-            },
-        ]
+    io = _requested_io(text, "3.3V")
 
     return {
         "description": text,
         "mcu": mcu,
         "io": io,
+        "plan_status": "DEMO_FALLBACK" if io else "NEEDS_MODEL_PLAN",
         "board": {
             "width": width,
             "height": height,
@@ -338,25 +283,52 @@ def _art(aid: str, name: str, kind: str, content: Any, note: str = "") -> dict[s
 
 
 def _bom_csv(spec: dict[str, Any]) -> str:
+    """Generic placeholder BOM: MCU plus only the explicitly requested IO."""
     rows = [
         ["Ref", "Value", "Package", "Qty", "LCSC", "Note"],
         ["U1", spec["mcu"]["part"], spec["mcu"]["package"], "1", "待绑定", "主控/模组"],
-        ["U2", "AMS1117-3.3", "SOT-223", "1", "C6186", "3.3V LDO"],
-        ["J1", "USB-C 16P", "SMD", "1", "C165948", "5V 输入"],
-        ["SW1", "RESET", "3×4mm", "1", "待绑定", "复位"],
-        ["SW2", "BOOT", "3×4mm", "1", "待绑定", "启动"],
-        ["SW3/SW4", "USER", "3×4mm", "2", "待绑定", "用户按键"],
-        ["BZ1", "有源蜂鸣器", "12mm", "1", "待绑定", "低电平触发"],
-        ["D1", "LED", "0603", "1", "待绑定", "状态指示"],
-        ["R1/R2", "4.7k", "0603", "2", "C21190", "I2C 上拉"],
-        ["R3/R4/R5", "1k/10k", "0603", "3", "待绑定", "LED/按键"],
-        ["C1/C2", "10uF/100nF", "0805/0603", "4", "待绑定", "电源去耦"],
-        ["TP1-TP6", "Test Point", "1.0mm", "6", "待绑定", "测试点"],
-        ["JP1-JP4", "0Ω", "0603", "4", "待绑定", "I2C/电源隔离"],
     ]
+    for i, item in enumerate(spec.get("io") or [], start=1):
+        rows.append([f"X{i}", item["device"], "待确认", "1", "待绑定", "用户明确要求的外设（型号待模型 plan）"])
     buf = io.StringIO()
     csv.writer(buf).writerows(rows)
     return buf.getvalue()
+
+
+def _filter_selection_for_io(selection: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
+    """Drop demo-catalog peripherals the user never asked for.
+
+    ``components.select_components`` is a fixed demo profile (buzzer / keys /
+    LED / I2C header).  The fallback may only show what the request names, so
+    prune the unused groups before the BOM/netlist artifacts are built.
+    """
+    text = str(spec.get("description") or "")
+    wants_display = _mentions(text, "oled", "lcd", "屏幕", "显示", "数码管")
+    wants_sensor = _mentions(text, "温湿度", "sht", "传感器", "sensor")
+    wants_buzzer = _mentions(text, "蜂鸣器", "buzzer", "报警", "beep")
+    wants_led = _mentions(text, "led", "指示灯", "状态灯")
+    wants_keys = _mentions(text, "按键", "button", "key", "轻触")
+    remove: set[str] = set()
+    if not wants_buzzer:
+        remove.update({"BZ1", "Q1", "R5", "D1", "JP3"})
+    if not wants_led:
+        remove.update({"D2", "R6", "JP4"})
+    if not wants_keys:
+        remove.update({"SW1", "SW2", "R7", "R8"})
+    if not (wants_display or wants_sensor):
+        remove.update({"J2", "R3", "R4", "JP1", "TP4", "TP5"})
+    if not remove:
+        return selection
+    kept = [row for row in selection.get("components") or [] if str(row.get("ref")) not in remove]
+    selection = {**selection, "components": kept, "design_mode": True}
+    selection["summary"] = {
+        **selection.get("summary", {}),
+        "total": len(kept),
+        "verified": sum(1 for r in kept if r.get("verified")),
+        "needs_review": sum(1 for r in kept if not r.get("verified")),
+        "datasheet_pending": sum(1 for r in kept if r.get("datasheet_status") == "pending"),
+    }
+    return selection
 
 
 def _board_svg(spec: dict[str, Any]) -> str:
@@ -394,28 +366,29 @@ def _board_svg(spec: dict[str, Any]) -> str:
             f'rx="{float(slot.get("r", 1))*scale:.1f}" fill="#070c0e" stroke="#5f7f82" stroke-width="1"/>'
         )
 
-    # block placement, normalized to board coordinates
-    blocks = [
-        (4, 30, 14, 12, "USB-C", "#5eead4"),
-        (22, 30, 16, 16, "ESP32-S3", "#8fb8c0"),
-        (42, 32, 6, 6, "LDO", "#5eead4"),
-        (8, 9, 15, 9, "OLED", "#7ea7d8"),
-        (28, 8, 12, 7, "Buzzer", "#d9b36e"),
-        (44, 9, 5, 5, "LED", "#d9b36e"),
-        (8, 20, 7, 5, "SW1", "#78909c"),
-        (17, 20, 7, 5, "SW2", "#78909c"),
-    ]
-    for bx, by, bwd, bht, label, color in blocks:
-        # scale from 50mm reference to board size
-        rx, ry = bx / 50 * w, by / 50 * h
-        rw, rh = bwd / 50 * w, bht / 50 * h
+    # block placement: only the MCU, power rails and explicitly requested IO.
+    blocks: list[tuple[str, str]] = [(str(spec.get("power", {}).get("input") or "INPUT"), "#5eead4")]
+    for rail in (spec.get("power", {}).get("rails") or []):
+        blocks.append((str(rail.get("name") or "RAIL"), "#7ea7d8" if "3V3" in str(rail.get("name")) else "#5eead4"))
+    blocks.append((spec["mcu"]["family"] + " MCU", "#8fb8c0"))
+    for item in (spec.get("io") or []):
+        blocks.append((str(item.get("device") or "IO"), "#d9b36e"))
+    n = len(blocks)
+    cols = 1 if n <= 1 else 2 if n <= 4 else 3
+    rows = max(1, (n + cols - 1) // cols)
+    margin = 10.0
+    bw_mm = max(6.0, (w - 2 * margin - (cols - 1) * 3) / cols)
+    bh_mm = max(5.0, (h - 2 * margin - (rows - 1) * 3) / rows)
+    for i, (label, color) in enumerate(blocks):
+        rx = margin + (i % cols) * (bw_mm + 3)
+        ry = margin + (i // cols) * (bh_mm + 3)
         parts.append(
-            f'<rect x="{X(rx):.1f}" y="{Y(ry):.1f}" width="{rw*scale:.1f}" height="{rh*scale:.1f}" '
+            f'<rect x="{X(rx):.1f}" y="{Y(ry):.1f}" width="{bw_mm*scale:.1f}" height="{bh_mm*scale:.1f}" '
             f'rx="3" fill="{color}22" stroke="{color}" stroke-width="1"/>'
         )
         parts.append(
-            f'<text x="{X(rx+rw/2):.1f}" y="{Y(ry+rh/2):.1f}" fill="{color}" font-family="ui-monospace,Consolas,monospace" '
-            f'font-size="8" text-anchor="middle" dominant-baseline="middle">{escape(label)}</text>'
+            f'<text x="{X(rx+bw_mm/2):.1f}" y="{Y(ry+bh_mm/2):.1f}" fill="{color}" font-family="ui-monospace,Consolas,monospace" '
+            f'font-size="6" text-anchor="middle" dominant-baseline="middle">{escape(label[:14])}</text>'
         )
 
     # test point markers
@@ -432,20 +405,22 @@ def _board_svg(spec: dict[str, Any]) -> str:
 
 
 def _schematic_svg(spec: dict[str, Any]) -> str:
-    boxes = [
-        (20, 50, 90, 50, "USB-C\n5V", "#5eead4"),
-        (150, 50, 90, 50, "LDO\n3.3V", "#5eead4"),
-        (280, 40, 120, 70, spec["mcu"]["family"] + "\nMCU", "#8fb8c0"),
-        (450, 30, 120, 44, "I2C OLED\n0x3C", "#7ea7d8"),
-        (450, 90, 120, 44, "SHT30\n0x44", "#7ea7d8"),
-        (450, 150, 120, 44, "Buzzer\nIO6", "#d9b36e"),
-        (450, 210, 120, 44, "LED / Keys\nIO7-9", "#d9b36e"),
-    ]
+    """P0 block view generated from the requested rails / IO only."""
+    rails = spec.get("power", {}).get("rails") or []
+    io = spec.get("io") or []
+    boxes: list[tuple[int, int, int, int, str, str]] = []
+    boxes.append((20, 50, 110, 50, str(spec.get("power", {}).get("input") or "INPUT"), "#5eead4"))
+    for i, rail in enumerate(rails):
+        boxes.append((20, 130 + i * 62, 110, 50, str(rail.get("name") or "RAIL"), "#7ea7d8"))
+    boxes.append((280, 40, 130, 70, spec["mcu"]["family"] + "\nMCU", "#8fb8c0"))
+    for i, item in enumerate(io):
+        boxes.append((470, 20 + i * 62, 130, 46, str(item.get("device") or "IO"), "#d9b36e"))
+    height = max(290, 80 + 62 * max(len(rails), len(io)))
     parts = [
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 620 290" role="img" aria-label="Schematic block plan">',
-        '<rect width="620" height="290" fill="#0d131a"/>',
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 {height}" role="img" aria-label="Schematic block plan">',
+        f'<rect width="640" height="{height}" fill="#0d131a"/>',
         '<defs><pattern id="grid2" width="16" height="16" patternUnits="userSpaceOnUse"><path d="M16 0H0V16" fill="none" stroke="#17222d" stroke-width="1"/></pattern></defs>',
-        '<rect width="620" height="290" fill="url(#grid2)"/>',
+        f'<rect width="640" height="{height}" fill="url(#grid2)"/>',
     ]
     for x, y, w, h, label, color in boxes:
         parts.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="8" fill="{color}18" stroke="{color}" stroke-width="1.3"/>')
@@ -453,11 +428,13 @@ def _schematic_svg(spec: dict[str, Any]) -> str:
         for i, line in enumerate(lines):
             parts.append(
                 f'<text x="{x+w/2}" y="{y+h/2 + (i-(len(lines)-1)/2)*13}" fill="{color}" '
-                f'font-family="ui-monospace,Consolas,monospace" font-size="11" text-anchor="middle" dominant-baseline="middle">{escape(line)}</text>'
+                f'font-family="ui-monospace,Consolas,monospace" font-size="11" text-anchor="middle" dominant-baseline="middle">{escape(line[:18])}</text>'
             )
-    # simple connections
-    for x1, y1, x2, y2 in [(110, 75, 150, 75), (240, 75, 280, 75), (400, 75, 450, 52), (400, 75, 450, 112), (400, 75, 450, 172), (400, 75, 450, 232)]:
-        parts.append(f'<path d="M{x1} {y1} H{(x1+x2)/2} V{y2} H{x2}" fill="none" stroke="#40515f" stroke-width="1.4"/>')
+    for i in range(len(rails)):
+        parts.append(f'<path d="M130 75 H150 V{155 + i * 62} H160" fill="none" stroke="#40515f" stroke-width="1.4"/>')
+    for i in range(len(io)):
+        y = 43 + i * 62
+        parts.append(f'<path d="M410 75 H440 V{y} H470" fill="none" stroke="#40515f" stroke-width="1.4"/>')
     parts.append('<text x="20" y="20" fill="#8fa3b5" font-family="ui-monospace,Consolas,monospace" font-size="10">BLOCK PLAN · P0 PREVIEW · NOT A FABRICATION SCHEMATIC</text>')
     parts.append("</svg>")
     return "".join(parts)
@@ -494,16 +471,21 @@ def _power_svg(spec: dict[str, Any]) -> str:
 
 def build_artifacts(spec: dict[str, Any], fetch_datasheets: bool = False) -> dict[str, list[dict[str, Any]]]:
     design = spec.get("design")
+    part = (spec.get("mcu") or {}).get("part", "")
     if design and design.get("components") and design.get("nets"):
         selection = selection_from_design(design)
     else:
-        # The deterministic fallback only knows the two example profiles. For
-        # any other MCU, the model must provide a component/netlist plan; do not
-        # silently substitute ESP32 when the user asked for something else.
-        part = (spec.get("mcu") or {}).get("part", "")
+        # The deterministic fallback only knows the two example profiles, and
+        # only when the user actually named the peripherals.  A vague request
+        # must come back as NEEDS_MODEL_PLAN instead of a screen/buzzer default.
+        if spec.get("plan_status") == "NEEDS_MODEL_PLAN" or not (spec.get("io") or []):
+            raise ValueError(
+                "NEEDS_MODEL_PLAN: no complete model plan and no explicit peripheral list; "
+                "refusing to invent RTC / display / keys / buzzer / LED"
+            )
         if part not in {"ESP32-S3-WROOM-1-N8R8", "STM32F103C8T6"}:
             raise ValueError(f"MCU_NOT_READY: no plan supplied for {part or 'unknown MCU'}")
-        selection = select_components(spec)
+        selection = _filter_selection_for_io(select_components(spec), spec)
     if fetch_datasheets:
         selection = datasheets.enrich(selection)
     net = netlist(selection)
@@ -661,8 +643,8 @@ def _requirements_md(spec: dict[str, Any]) -> str:
 - 描述：{spec['description']}
 - 主控：**{spec['mcu']['part']}**
 - 板框：{spec['board']['width']:g} × {spec['board']['height']:g} mm，{spec['board']['layers']} 层
-- 电源：USB-C 5V → 3.3V
-- IO：{len(spec['io'])} 个功能块
+- 电源：{spec['power']['input']}；轨：{', '.join(r.get('name','') for r in spec['power']['rails'])}
+- IO：{len(spec['io'])} 个功能块{('（' + '、'.join(i['device'] for i in spec['io']) + '）') if spec['io'] else '（未明确要求外设，待模型 plan）'}
 - 测试点：{len(spec['testpoints'])} 个
 
 > 这是 P0 结构化演示；正式项目会由 Intake Agent 追问并生成完整需求。
@@ -717,25 +699,20 @@ def _power_md(spec: dict[str, Any]) -> str:
 
 
 def _schematic_md(spec: dict[str, Any]) -> str:
+    io_lines = "\n".join(f"{i}. {item['device']}（{item.get('interface') or '接口待确认'}）" for i, item in enumerate(spec.get('io') or [], start=1))
     return f"""# 原理图方案（P0 预览）
 
 ## 块
 
-1. USB-C 5V 输入 + 保护
-2. AMS1117-3.3 / 3.3V 轨
-3. {spec['mcu']['part']} 最小系统
-4. I2C 总线 + 上拉 + 0Ω 隔离
-5. 蜂鸣器低边驱动
-6. LED / 按键
-7. 测试点 TP1–TP6
+1. {spec['power']['input']} 输入 + 保护
+2. {spec['mcu']['part']} 最小系统
+{io_lines or '（用户未明确要求外设，等待模型 plan，不默认屏幕/RTC/按键/蜂鸣器/LED）'}
 
 ## 检查
 
 - 电源/地网络命名一致
-- I2C 上拉 4.7k，地址不冲突
-- 蜂鸣器续流/驱动
 - 复位/启动脚不被占用
-- 测试点覆盖 5V/3.3V/GND/SDA/SCL/EN
+- 只保留用户明确要求的外设
 
 > 这是块级方案，不是可直接制造的原理图。真实 `.eprj3` 生成与 ERC 在 P1 接入。
 """

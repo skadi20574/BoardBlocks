@@ -45,13 +45,19 @@
   </header>
 
   <div class="notice-stack" id="noticeStack" role="region" aria-label="通知中心" aria-live="polite" hidden>
-    <div class="notice-stack-head">
-      <span class="eyebrow">NOTICES / 通知</span>
-      <span class="notice-stack-count" id="noticeCount">0</span>
-      <button class="notice-clear" id="noticeClear" type="button" title="关闭所有可关闭通知">全部关闭</button>
-    </div>
     <div class="notice-list" id="noticeList"></div>
+    <button class="notice-clear" id="noticeClear" type="button" title="关闭全部通知">清空</button>
   </div>
+
+  <section class="notice-detail" id="noticeDetail" role="dialog" aria-label="通知详情" hidden>
+    <header class="notice-detail-head">
+      <span class="notice-tag" id="noticeDetailTag">详情</span>
+      <strong id="noticeDetailTitle">通知详情</strong>
+      <span class="notice-detail-time" id="noticeDetailTime"></span>
+      <button class="notice-detail-close" id="noticeDetailClose" type="button" aria-label="关闭详情">×</button>
+    </header>
+    <div class="notice-detail-body" id="noticeDetailBody"></div>
+  </section>
 
   <div class="app">
     <aside class="rail" id="rail">
@@ -102,12 +108,14 @@
 
           <div class="mcu-card" id="mcuCard" hidden></div>
 
-          <div class="agent-strip" id="agentStrip" hidden>
-            <div class="agent-strip-head">
-              <span class="eyebrow">SUBAGENTS / 子代理</span>
-              <span class="agent-strip-meta" id="agentStripMeta"></span>
-            </div>
-            <div class="agent-rows" id="agentRows"></div>
+          <div class="agent-strip collapsed" id="agentStrip" hidden>
+            <button class="agent-group-toggle" id="agentGroupToggle" type="button" aria-expanded="false">
+              <span class="agent-group-caret" id="agentGroupCaret">▸</span>
+              <span class="agent-group-label">SUBAGENTS / 子代理</span>
+              <span class="agent-group-latest" id="agentGroupLatest">暂无输出</span>
+              <span class="agent-group-meta" id="agentGroupMeta"></span>
+            </button>
+            <div class="agent-group-body" id="agentRows" hidden></div>
           </div>
 
           <div class="chat-log" id="chatLog"></div>
@@ -243,10 +251,24 @@
         <input id="baseUrl" placeholder="https://api.deepseek.com">
       </label>
       <label>Model
-        <input id="modelName" placeholder="deepseek-chat">
+        <span class="model-row">
+          <input id="modelName" list="modelOptions" autocomplete="off" placeholder="deepseek-chat">
+          <button class="btn ghost model-load" id="loadModelsBtn" type="button">读取模型列表</button>
+        </span>
+        <datalist id="modelOptions"></datalist>
       </label>
+      <p class="hint model-list-status" id="modelListStatus">可手填 Model；点“读取模型列表”尝试从 provider 的 /models 读取。</p>
+      <label>思考深度
+        <select id="reasoningSelect">
+          <option value="max">Max（最深）</option>
+          <option value="high">High</option>
+          <option value="low">Low</option>
+          <option value="off">Off（关闭思考参数）</option>
+        </select>
+      </label>
+      <div class="settings-current" id="settingsCurrent"></div>
       <label>API Key
-        <input id="apiKey" type="password" placeholder="只保存在当前进程内存，不写入项目">
+        <input id="apiKey" type="password" placeholder="已配置；留空表示不修改">
       </label>
       <p class="hint" id="storageHint">Key 使用 Windows DPAPI 加密保存在本机用户目录，不写入项目或 Git；重启/升级后仍保留。</p>
       <div class="modal-actions">
@@ -266,14 +288,19 @@
         <button class="icon-btn" data-close="mcuModal" aria-label="关闭">×</button>
       </div>
       <div id="mcuModalBody"></div>
+      <p class="mcu-modal-error" id="mcuModalError" hidden></p>
       <p class="hint" id="mcuModalHint">
         主控不会自动替换。只有精确 MPN/LCSC 命中嘉立创 EDA 系统库，或你明确上传符号后，生成器才会落位。
+        操作按钮固定在视口底部。
       </p>
-      <div class="modal-actions">
-        <button class="btn ghost" data-close="mcuModal">取消</button>
-        <button class="btn primary" id="mcuConfirmBtn" type="button">确认并重新生成 EDA</button>
-      </div>
     </div>
+  </div>
+
+  <div class="mcu-fixed-actions" id="mcuFixedActions" hidden>
+    <span class="mcu-fixed-note" id="mcuFixedNote">主控待确认</span>
+    <button class="btn primary" id="mcuFixedUse" type="button">使用此候选</button>
+    <button class="btn ghost" id="mcuFixedUpload" type="button">上传符号</button>
+    <button class="btn ghost" id="mcuFixedChange" type="button">换主控</button>
   </div>
 
   <script src="/static/app.js" defer></script>

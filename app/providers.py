@@ -11,19 +11,71 @@ import httpx
 from . import settings_store
 
 
+# Thinking depth is a user preference, not a secret. It is persisted with the
+# provider settings and translated per provider at request time.
+REASONING_EFFORTS = ("max", "high", "low", "off")
+REASONING_LABELS = {"max": "Max", "high": "High", "low": "Low", "off": "Off"}
+
+# Provider request values. OpenAI-compatible APIs accept low/medium/high; "max"
+# is our UI label for the highest supported depth. "off" omits the parameter
+# instead of sending a value some servers reject.
+_EFFORT_BODY = {"max": "high", "high": "high", "low": "low", "off": None}
+
+# Known fallback lists are only ids the provider itself documents. They are
+# shown when /models cannot be reached, so the model field never becomes a
+# dead end; the user can always type an id manually.
+KNOWN_MODELS: dict[str, list[dict[str, str]]] = {
+    "deepseek": [
+        {"id": "deepseek-chat", "label": "DeepSeek Chat"},
+        {"id": "deepseek-reasoner", "label": "DeepSeek Reasoner"},
+    ],
+    "openai-compatible": [],
+    "demo": [{"id": "demo", "label": "Demo Agent（本地）"}],
+}
+
+_REASONING_KEYS = ("reasoning_effort", "thinking", "reasoning")
+
+
+def normalize_effort(value: Any, default: str = "max") -> str:
+    text = str(value or "").strip().lower()
+    aliases = {
+        "maximum": "max",
+        "max": "max",
+        "high": "high",
+        "medium": "high",
+        "med": "high",
+        "low": "low",
+        "minimal": "low",
+        "off": "off",
+        "none": "off",
+        "disabled": "off",
+        "0": "off",
+    }
+    return aliases.get(text, default if default in REASONING_EFFORTS else "max")
+
+
+def effort_label(value: Any) -> str:
+    return REASONING_LABELS.get(normalize_effort(value), "Max")
+
+
 @dataclass
 class ProviderConfig:
     provider: str = "demo"
     base_url: str = "https://api.deepseek.com"
     model: str = "deepseek-chat"
     api_key: str = field(default="", repr=False)
+    reasoning_effort: str = "max"
 
     def public(self) -> dict[str, Any]:
+        effort = normalize_effort(self.reasoning_effort)
         return {
             "provider": self.provider,
             "base_url": self.base_url,
             "model": self.model,
             "has_key": bool(self.api_key),
+            "reasoning_effort": effort,
+            "thinking": effort != "off",
+            "effort_label": REASONING_LABELS[effort],
         }
 
 
@@ -34,6 +86,7 @@ _CONFIG = ProviderConfig(
     base_url=str(_LOADED.get("base_url") or "https://api.deepseek.com"),
     model=str(_LOADED.get("model") or "deepseek-chat"),
     api_key=str(_LOADED.get("api_key") or ""),
+    reasoning_effort=normalize_effort(_LOADED.get("reasoning_effort")),
 )
 _STORAGE: dict[str, Any] = {
     "storage": _LOADED.get("storage") or settings_store.storage_info()["storage"],
@@ -67,11 +120,20 @@ def update_config(data: dict[str, Any]) -> dict[str, Any]:
             api_key = str(data["api_key"]).strip()
         if data.get("clear_key"):
             api_key = ""
+        effort = normalize_effort(
+            data.get("reasoning_effort") if data.get("reasoning_effort") is not None else _CONFIG.reasoning_effort,
+            _CONFIG.reasoning_effort,
+        )
+        # A provider that explicitly reports thinking=false is the same state as
+        # effort=off; never let the two settings disagree.
+        if data.get("thinking") is False:
+            effort = "off"
         _CONFIG = ProviderConfig(
             provider=provider,
             base_url=base_url,
             model=model,
             api_key=api_key,
+            reasoning_effort=effort,
         )
         saved = settings_store.save_settings(
             {
@@ -79,6 +141,7 @@ def update_config(data: dict[str, Any]) -> dict[str, Any]:
                 "base_url": base_url,
                 "model": model,
                 "api_key": api_key,
+                "reasoning_effort": effort,
             }
         )
         _STORAGE = {
@@ -87,6 +150,107 @@ def update_config(data: dict[str, Any]) -> dict[str, Any]:
             "credential_error": saved.get("error") or "",
         }
         return public_config()
+
+
+def _reasoning_body(cfg: ProviderConfig) -> dict[str, Any]:
+    value = _EFFORT_BODY.get(normalize_effort(cfg.reasoning_effort))
+    return {"reasoning_effort": value} if value else {}
+
+
+def _without_reasoning(payload: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in payload.items() if key not in _REASONING_KEYS}
+
+
+async def _post_chat(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+) -> httpx.Response:
+    """POST one chat request; retry without thinking params if rejected.
+
+    Some OpenAI-compatible servers reject unknown fields with 400/422. Trying
+    once without ``reasoning_effort`` keeps model switching usable instead of
+    breaking every request on providers that do not implement it.
+    """
+    response = await client.post(url, headers=headers, json=payload)
+    if response.status_code in {400, 422} and any(key in payload for key in _REASONING_KEYS):
+        fallback = await client.post(url, headers=headers, json=_without_reasoning(payload))
+        if fallback.status_code < 400:
+            return fallback
+    return response
+
+
+def _error_meta(cfg: ProviderConfig, error: str = "") -> dict[str, Any]:
+    return {
+        "tokens": None,
+        "tok_per_s": None,
+        "cache_hit": None,
+        "model": cfg.model,
+        "reasoning_effort": normalize_effort(cfg.reasoning_effort),
+        "error": error,
+    }
+
+
+def known_models(provider: str) -> list[dict[str, str]]:
+    return [dict(item) for item in KNOWN_MODELS.get(provider, [])]
+
+
+async def list_models(provider: str | None = None, base_url: str | None = None) -> dict[str, Any]:
+    """Return selectable model ids without ever exposing the API key.
+
+    DeepSeek's documented ids are returned even when /models is unreachable or
+    no key is configured, so the settings UI always has a usable starting list.
+    The user can still type any model id manually.
+    """
+    cfg = get_config()
+    selected = str(provider or cfg.provider or "demo").strip()
+    if selected not in {"demo", "deepseek", "openai-compatible"}:
+        selected = "openai-compatible"
+    base = str(base_url or cfg.base_url or "").strip().rstrip("/")
+    fallback = known_models(selected)
+    result: dict[str, Any] = {
+        "ok": False,
+        "provider": selected,
+        "base_url": base,
+        "models": fallback,
+        "source": "builtin" if fallback else "",
+        "error": "",
+        "checked_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    if selected == "demo":
+        return {**result, "ok": True, "source": "builtin"}
+    if not cfg.api_key:
+        return {**result, "error": "NO_KEY" if not fallback else "", "ok": bool(fallback)}
+    if not base:
+        return {**result, "error": "NO_BASE_URL"}
+    try:
+        async with httpx.AsyncClient(timeout=12) as client:
+            response = await client.get(
+                base + "/models",
+                headers={"Authorization": f"Bearer {cfg.api_key}", "Content-Type": "application/json"},
+            )
+            response.raise_for_status()
+            body = response.json()
+    except Exception as exc:  # noqa: BLE001 - surfaced as a non-blocking UI warning
+        return {**result, "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+    items = body.get("data") if isinstance(body, dict) else body
+    models: list[dict[str, str]] = []
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, str):
+                mid = item.strip()
+                label = mid
+            elif isinstance(item, dict):
+                mid = str(item.get("id") or item.get("name") or "").strip()
+                label = str(item.get("name") or item.get("id") or mid)
+            else:
+                continue
+            if mid and not any(existing["id"] == mid for existing in models):
+                models.append({"id": mid, "label": label})
+    if not models:
+        return {**result, "error": "EMPTY_MODEL_LIST"}
+    return {**result, "ok": True, "models": models, "source": "provider"}
 
 
 def demo_reply(text: str, project: dict[str, Any]) -> str:
@@ -122,7 +286,7 @@ async def complete_json(
     """
     cfg = get_config()
     if cfg.provider == "demo" or not cfg.api_key:
-        return {"error": "demo"}, "demo", {"tokens": None, "tok_per_s": None, "cache_hit": None, "model": "demo"}
+        return {"error": "demo"}, "demo", {"tokens": None, "tok_per_s": None, "cache_hit": None, "model": "demo", "reasoning_effort": "off"}
     url = cfg.base_url.rstrip("/") + "/chat/completions"
     payload = {
         "model": cfg.model,
@@ -132,14 +296,16 @@ async def complete_json(
         ],
         "temperature": 0.1,
         "response_format": {"type": "json_object"},
+        **_reasoning_body(cfg),
     }
     try:
         started = time.perf_counter()
         async with httpx.AsyncClient(timeout=60) as client:
-            resp = await client.post(
+            resp = await _post_chat(
+                client,
                 url,
-                headers={"Authorization": f"Bearer {cfg.api_key}", "Content-Type": "application/json"},
-                json=payload,
+                {"Authorization": f"Bearer {cfg.api_key}", "Content-Type": "application/json"},
+                payload,
             )
             resp.raise_for_status()
             body = resp.json()
@@ -162,16 +328,14 @@ async def complete_json(
                 "tok_per_s": round(completion / elapsed, 1) if completion else None,
                 "cache_hit": cache_hit,
                 "model": cfg.model,
+                "reasoning_effort": normalize_effort(cfg.reasoning_effort),
                 "elapsed": round(elapsed, 3),
             }
             return data, f"{cfg.provider}:{cfg.model}", meta
     except Exception as exc:  # noqa: BLE001
-        return {"error": f"{type(exc).__name__}: {str(exc)[:160]}"}, "error", {
-            "tokens": None,
-            "tok_per_s": None,
-            "cache_hit": None,
-            "model": cfg.model,
-        }
+        return {"error": f"{type(exc).__name__}: {str(exc)[:160]}"}, "error", _error_meta(
+            cfg, f"{type(exc).__name__}: {str(exc)[:160]}"
+        )
 
 
 async def chat(
@@ -187,7 +351,7 @@ async def chat(
     cfg = get_config()
     last = messages[-1]["content"] if messages else ""
     if cfg.provider == "demo" or not cfg.api_key:
-        return demo_reply(last, project), "demo", {"tokens": None, "tok_per_s": None, "cache_hit": None, "model": "demo"}
+        return demo_reply(last, project), "demo", {"tokens": None, "tok_per_s": None, "cache_hit": None, "model": "demo", "reasoning_effort": "off"}
 
     system = system_prompt or (
         "你是 BoardBlocks 的开发板设计 Intake Agent。"
@@ -204,14 +368,16 @@ async def chat(
             *messages[-12:],
         ],
         "temperature": 0.3,
+        **_reasoning_body(cfg),
     }
     try:
         started = time.perf_counter()
         async with httpx.AsyncClient(timeout=45) as client:
-            resp = await client.post(
+            resp = await _post_chat(
+                client,
                 url,
-                headers={"Authorization": f"Bearer {cfg.api_key}", "Content-Type": "application/json"},
-                json=payload,
+                {"Authorization": f"Bearer {cfg.api_key}", "Content-Type": "application/json"},
+                payload,
             )
             resp.raise_for_status()
             data = resp.json()
@@ -231,11 +397,12 @@ async def chat(
                 "tok_per_s": tps,
                 "cache_hit": cache_hit,
                 "model": cfg.model,
+                "reasoning_effort": normalize_effort(cfg.reasoning_effort),
                 "elapsed": round(elapsed, 3),
             }
     except Exception as exc:  # noqa: BLE001 - surface a readable UI error
         return (
             f"模型调用失败：{type(exc).__name__}。已保留当前项目，不会写坏产物。可以检查 Base URL / Model / Key，或切回 Demo。",
             "error",
-            {"tokens": None, "tok_per_s": None, "cache_hit": None, "model": cfg.model},
+            _error_meta(cfg, f"{type(exc).__name__}: {str(exc)[:160]}"),
         )

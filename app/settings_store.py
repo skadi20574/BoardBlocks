@@ -10,6 +10,22 @@ from pathlib import Path
 from typing import Any
 
 APP_DIR_NAME = "BoardBlocks"
+REASONING_EFFORTS = ("max", "high", "low", "off")
+
+
+def _normalize_effort(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    return {
+        "maximum": "max",
+        "max": "max",
+        "high": "high",
+        "medium": "high",
+        "low": "low",
+        "minimal": "low",
+        "off": "off",
+        "none": "off",
+        "disabled": "off",
+    }.get(text, "max")
 
 
 def _config_dir() -> Path:
@@ -111,6 +127,7 @@ def load_settings() -> dict[str, Any]:
         "provider": str(data.get("provider") or "demo"),
         "base_url": str(data.get("base_url") or "https://api.deepseek.com"),
         "model": str(data.get("model") or "deepseek-chat"),
+        "reasoning_effort": _normalize_effort(data.get("reasoning_effort")),
         "api_key": "",
         "storage": data.get("storage") or "windows-dpapi",
         "persisted": True,
@@ -133,6 +150,7 @@ def save_settings(data: dict[str, Any]) -> dict[str, Any]:
         "provider": data.get("provider") or "demo",
         "base_url": data.get("base_url") or "https://api.deepseek.com",
         "model": data.get("model") or "deepseek-chat",
+        "reasoning_effort": _normalize_effort(data.get("reasoning_effort")),
         "storage": data.get("storage") or ("windows-dpapi" if sys.platform == "win32" else "file-0600"),
     }
     key = str(data.get("api_key") or "")

@@ -33,6 +33,20 @@ const LABEL_MARGIN = 10;   // page margin for labels
 
 const log = [];
 function note(msg) { log.push(String(msg)); }
+let timerSeq = 0;
+function sleep(ms) {
+  const id = 'bb' + (timerSeq++) + '-' + Date.now();
+  return new Promise((resolve) => eda.sys_Timer.setTimeoutTimer(id, ms, resolve));
+}
+function safeName(text, fallback) {
+  // Keep Unicode (the title block is Chinese) but strip characters that cannot
+  // be used in the on-disk schematic directory.
+  const s = String(text == null ? '' : text)
+    .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return (s || String(fallback || 'BoardBlocks')).slice(0, 80);
+}
 
 function low(v) { return String(v == null ? '' : v).toLowerCase(); }
 function norm(v) { return low(v).replace(/\u03bc/g, 'u').replace(/[^a-z0-9.]+/g, ''); }
@@ -649,16 +663,32 @@ for (let i = 0; i < 40; i++) {
 if (!projectInfo || !projectInfo.data || !projectInfo.data.length) throw new Error('no boards');
 const boardUuid = projectInfo.data[0].uuid;
 try { await eda.dmt_Project.modifyProjectFriendlyName(boardUuid, String(meta.title || 'BoardBlocks')); } catch (e) { note('project rename failed: ' + e); }
-try { await eda.dmt_Board.modifyBoardName(boardUuid, String(meta.board_name || 'MAIN BOARD')); } catch (e) { note('board rename failed: ' + e); }
+// modifyBoardName(originalBoardName, newBoardName) is name based and its first
+// call after opening a fixture is asynchronous/returns false.  Retry until the
+// readback matches; otherwise the new schematic cannot be attached to a board.
+let boardNameNow = String((projectInfo.data[0] || {}).name || '');
+const wantedBoardName = String(meta.board_name || 'MAIN BOARD');
+for (let attempt = 0; attempt < 5 && boardNameNow !== wantedBoardName; attempt++) {
+  try { await eda.dmt_Board.modifyBoardName(boardNameNow, wantedBoardName); } catch (e) { note('board rename failed: ' + e); }
+  await eda.dmt_Project.waitForReady(boardUuid, 120000).catch(() => null);
+  await sleep(300);
+  try {
+    const boards = await eda.dmt_Board.getAllBoardsInfo();
+    boardNameNow = String(((boards || [])[0] || {}).name || boardNameNow);
+  } catch (e) { note('board readback failed: ' + e); }
+}
+if (boardNameNow !== wantedBoardName) note('board name is now: ' + boardNameNow + ' (wanted ' + wantedBoardName + ')');
 const sysUuid = await eda.lib_LibrariesList.getSystemLibraryUuid();
 
 // ---------------------------------------------------------------------------
 // 8. Net graph (parsed before placement: unit expansion needs the pin usage)
 // ---------------------------------------------------------------------------
-const netPins = new Map();
-const pinNet = new Map();
-const netConflicts = [];
-const refPinTokens = new Map();
+// Every pin may belong to exactly one net.  A conflicting pin is collected as a
+// structured NET_CONFLICT and is *excluded from all nets* instead of silently
+// keeping the first assignment (which used to hide a real short and create a
+// fake single-pin warning elsewhere).
+const rawNetPins = new Map();
+const rawAssignments = new Map();
 for (const net of NETS) {
   const name = String(net.name || '').trim();
   if (!name) continue;
@@ -671,17 +701,33 @@ for (const net of NETS) {
     const pin = raw.slice(ix + 1).trim();
     if (!ref || !pin) continue;
     const pk = ref + '|' + pin;
-    if (pinNet.has(pk)) {
-      if (pinNet.get(pk) !== name) netConflicts.push({ ref, pin, nets: [pinNet.get(pk), name] });
-      continue;
-    }
-    pinNet.set(pk, name);
-    list.push({ ref, pin });
-    if (!refPinTokens.has(ref)) refPinTokens.set(ref, []);
-    refPinTokens.get(ref).push(pin);
+    if (!rawAssignments.has(pk)) rawAssignments.set(pk, []);
+    if (!rawAssignments.get(pk).includes(name)) rawAssignments.get(pk).push(name);
+    if (!list.some((x) => x.ref === ref && x.pin === pin)) list.push({ ref, pin });
   }
-  netPins.set(name, list);
+  rawNetPins.set(name, list);
 }
+const netConflicts = [];
+const conflictedPins = new Set();
+for (const [pk, names] of rawAssignments) {
+  if (names.length <= 1) continue;
+  conflictedPins.add(pk);
+  const ix = pk.indexOf('|');
+  netConflicts.push({ ref: pk.slice(0, ix), pin: pk.slice(ix + 1), nets: names });
+}
+const netPins = new Map();
+const pinNet = new Map();
+const refPinTokens = new Map();
+for (const [name, list] of rawNetPins) {
+  const clean = list.filter((x) => !conflictedPins.has(x.ref + '|' + x.pin));
+  netPins.set(name, clean);
+  for (const x of clean) {
+    pinNet.set(x.ref + '|' + x.pin, name);
+    if (!refPinTokens.has(x.ref)) refPinTokens.set(x.ref, []);
+    refPinTokens.get(x.ref).push(x.pin);
+  }
+}
+if (netConflicts.length) note('NET_CONFLICT: ' + JSON.stringify(netConflicts));
 const byRef = new Map();
 
 // ---------------------------------------------------------------------------
@@ -979,6 +1025,9 @@ for (const inst of instances) {
     const side = pinSideOf(inst, gp);
     const net = inst.pinNets.get(String(gp.pinNumber || ''));
     const sig = net && !isPowerNet(net) && !isGroundNet(net);
+    // Reserve the label stub offset as well as the text width: labels are now
+    // pushed at least 20 units off the pin, so the component spacing must make
+    // room for that lane or every candidate collides with a neighbouring body.
     const need = sig ? labelW(net) + 8 : LANE_FLAG;
     if (side === 'left') inst.laneL = Math.max(inst.laneL, need);
     else if (side === 'right') inst.laneR = Math.max(inst.laneR, need);
@@ -1414,7 +1463,8 @@ for (const b of activeBlocks) {
     const dirX = side === 'left' ? -1 : side === 'right' ? 1 : 0;
     const dirY = side === 'top' ? 1 : side === 'bottom' ? -1 : 0;
     let placed = null;
-    for (const dist of [0, 10, 20, 30, 40, 60, 80, 100, 120]) {
+    // Try a small readable offset before parking the label on the pin.
+    for (const dist of [10, 0, 20, 30, 40, 60, 80, 100, 120]) {
       for (const lat of [0, 10, -10, 20, -20, 30, -30]) {
         if (lat !== 0 && dist < 20) continue;
         const corner = { x: pin.x + dirX * dist, y: pin.y + dirY * dist };
@@ -1468,7 +1518,13 @@ for (const b of activeBlocks) {
   }
   b.stubSegs = stubSegs;
   b.laneBoxes = placedBoxes;
+  b.labelMinDistance = b.labels.length ? Math.min(...b.labels.map((l) => (l.dist || 0))) : null;
+  b.labelsAtPin = b.labels.filter((l) => !l.dist || l.overlap).length;
 }
+connectivityPlan.labelMinDistance = activeBlocks.length
+  ? Math.min(...activeBlocks.map((b) => (b.labelMinDistance == null ? 999 : b.labelMinDistance)))
+  : null;
+connectivityPlan.labelsAtPin = activeBlocks.reduce((a, b) => a + (b.labelsAtPin || 0), 0);
 
 // ---------------------------------------------------------------------------
 // 17. Page layout: rows of frames with a single uniform gutter.  Frames tile
@@ -1591,12 +1647,35 @@ if (meta.layout_only) {
 // ---------------------------------------------------------------------------
 // 18. Create the schematic, pages, title blocks and block frames
 // ---------------------------------------------------------------------------
-const schUuid = await eda.dmt_Schematic.createSchematic();
+const schTitle = safeName(meta.title, 'BoardBlocks');
+// Drop the fixture's blank schematic(s).  Keeping them would leave an extra
+// "Schematic1" page in the document tree and can make the new document name
+// ambiguous.
+try {
+  const old = await eda.dmt_Schematic.getAllSchematicsInfo();
+  for (const s of (old || [])) {
+    try { await eda.dmt_Schematic.deleteSchematic(s.uuid); } catch (e) { note('fixture schematic delete failed: ' + e); }
+  }
+  await eda.dmt_Project.waitForReady(boardUuid, 120000).catch(() => null);
+} catch (e) { note('fixture schematic cleanup failed: ' + e); }
+// createSchematic(boardName) attaches the new schematic to the real board; the
+// title block's board cell is derived from that association.
+let schUuid = await eda.dmt_Schematic.createSchematic(String(meta.board_name || ''));
+if (!schUuid) note('createSchematic(board) returned null; retrying without board');
+if (!schUuid) schUuid = await eda.dmt_Schematic.createSchematic();
 if (!schUuid) throw new Error('no schematic');
 await eda.dmt_Project.waitForReady(schUuid, 120000);
-let schInfo = await eda.dmt_Schematic.getSchematicInfo(schUuid);
+async function schematicInfoStable(uuid, minPages) {
+  let last = null;
+  for (let i = 0; i < 80; i++) {
+    try { last = await eda.dmt_Schematic.getSchematicInfo(uuid); } catch (e) { last = null; }
+    if (last && last.page && last.page.length >= (minPages || 1)) return last;
+    await sleep(200);
+  }
+  return last;
+}
+let schInfo = await schematicInfoStable(schUuid, 1);
 if (!schInfo || !schInfo.page || !schInfo.page.length) throw new Error('schematic has no page');
-try { await eda.dmt_Schematic.modifySchematicName(schUuid, safeAscii(meta.title, 'BoardBlocks')); } catch (e) { note('schematic rename failed: ' + e); }
 const pageUuidList = [schInfo.page[0].uuid];
 for (let i = 1; i < usedPages.length; i++) {
   const u = await eda.dmt_Schematic.createSchematicPage(schUuid);
@@ -1604,18 +1683,25 @@ for (let i = 1; i < usedPages.length; i++) {
   pageUuidList.push(u);
 }
 await eda.dmt_Project.waitForReady(schUuid, 120000);
-schInfo = await eda.dmt_Schematic.getSchematicInfo(schUuid);
-// Rename late (after the pages exist) and verify: the title block reads the
-// schematic / board names from the document tree.
-const schTitle = safeAscii(meta.title, 'BoardBlocks');
-for (let attempt = 0; attempt < 2; attempt++) {
-  try { await eda.dmt_Schematic.modifySchematicName(schUuid, schTitle); } catch (e) { note('schematic rename failed: ' + e); }
-  try { await eda.dmt_Board.modifyBoardName(boardUuid, String(meta.board_name || 'MAIN BOARD')); } catch (e) { note('board rename failed: ' + e); }
-  const check = await eda.dmt_Schematic.getSchematicInfo(schUuid);
-  if (check && check.name === schTitle) break;
-  await new Promise((r) => eda.sys_Timer.setTimeoutTimer('rn' + attempt + '-' + Date.now(), 400, r));
+schInfo = await schematicInfoStable(schUuid, usedPages.length);
+if (!schInfo || !schInfo.page || schInfo.page.length < usedPages.length) throw new Error('schematic pages did not settle');
+// modifySchematicName is asynchronous: the readback can stay "Schematic2" for
+// a tick.  Poll until the document tree really reports the new name.
+async function renameSchematicTo(uuid, wanted) {
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try { await eda.dmt_Schematic.modifySchematicName(uuid, wanted); } catch (e) { note('schematic rename failed: ' + e); }
+    await eda.dmt_Project.waitForReady(uuid, 120000).catch(() => null);
+    for (let i = 0; i < 30; i++) {
+      const si = await eda.dmt_Schematic.getSchematicInfo(uuid);
+      if (si && si.name === wanted) return true;
+      await sleep(200);
+    }
+  }
+  return false;
 }
-note('schematic name is now: ' + String((await eda.dmt_Schematic.getSchematicInfo(schUuid) || {}).name));
+const schematicNameResolved = await renameSchematicTo(schUuid, schTitle);
+schInfo = (await eda.dmt_Schematic.getSchematicInfo(schUuid)) || schInfo;
+note('schematic name is now: ' + String((schInfo || {}).name));
 const pageNameOf = (pi) => {
   const keys = usedPages[pi].frames.flat().map((f) => f.block.key);
   // keep the page name inside the title block cell (it is also the export suffix)
@@ -1626,8 +1712,11 @@ const pageNameOf = (pi) => {
 const pageNames = usedPages.map((_, i) => pageNameOf(i));
 const pageResults = [];
 const titleBlocks = [];
+const titleBlockReadback = [];
 const infoPanels = [];
 const frameRects = [];
+const framePlan = [];
+const frameReadback = [];
 const totalPages = usedPages.length;
 
 for (let pi = 0; pi < usedPages.length; pi++) {
@@ -1638,12 +1727,11 @@ for (let pi = 0; pi < usedPages.length; pi++) {
   if (!tab || !(await eda.dmt_EditorControl.waitForDocumentReady(tab))) throw new Error('page not ready: ' + name);
   await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 90000 });
   try { await eda.dmt_Schematic.modifySchematicPageName(uuid, name); } catch (e) { note('page rename failed: ' + e); }
-  if (pi === 0) {
-    // The document tree must be open before the schematic / board names stick.
-    try { await eda.dmt_Schematic.modifySchematicName(schUuid, schTitle); } catch (e) { note('schematic rename failed: ' + e); }
-    try { await eda.dmt_Board.modifyBoardName(boardUuid, String(meta.board_name || 'MAIN BOARD')); } catch (e) { note('board rename failed: ' + e); }
-    const chk = await eda.dmt_Schematic.getCurrentSchematicInfo();
-    note('schematic name after open: ' + String((chk || {}).name));
+  // Page rename is async too; the title block's @Page Name is derived from it.
+  for (let i = 0; i < 30; i++) {
+    const pcheck = await eda.dmt_Schematic.getSchematicPageInfo(uuid);
+    if (pcheck && pcheck.name === name) break;
+    await sleep(150);
   }
 
   const title = String(meta.title || 'BoardBlocks');
@@ -1652,7 +1740,7 @@ for (let pi = 0; pi < usedPages.length; pi++) {
   const versionShort = 'V' + version.replace(/^v/i, '').split('-')[0].split('.').slice(0, 2).join('.');
   const tb = {};
   try {
-    const pinfo = await eda.dmt_Schematic.getSchematicPageInfo(uuid);
+    let pinfo = await eda.dmt_Schematic.getSchematicPageInfo(uuid);
     const keys = Object.keys((pinfo && pinfo.titleBlockData) || {});
     const put = (key, value, showTitle, showValue) => { if (keys.includes(key)) tb[key] = { showTitle: !!showTitle, showValue: !!showValue, value }; };
     put('Company', 'BoardBlocks', false, true);
@@ -1664,20 +1752,92 @@ for (let pi = 0; pi < usedPages.length; pi++) {
     put('@Page Name', name, false, true);
     put('Drawed', 'BoardBlocks', false, true);
     if (Object.keys(tb).length) await eda.dmt_Schematic.modifySchematicPageTitleBlock(true, tb);
-    titleBlocks.push({ page: name, title, board, version: versionShort, page_no: pi + 1, page_count: totalPages, keys });
+    await sleep(250);
+    await eda.dmt_Project.waitForReady(uuid, 120000).catch(() => null);
+    pinfo = await eda.dmt_Schematic.getSchematicPageInfo(uuid);
+    const values = Object.fromEntries(Object.entries((pinfo && pinfo.titleBlockData) || {}).map(([k, v]) => [k, v && v.value]));
+    titleBlocks.push({ page: name, title, board, version: versionShort, page_no: pi + 1, page_count: totalPages, keys, values });
+    titleBlockReadback.push({ page: name, values, schematic_cell: values['@Schematic Name'] });
   } catch (e) {
     note('title block failed: ' + name + ' :: ' + e);
-    titleBlocks.push({ page: name, title, board, version: versionShort, page_no: pi + 1, page_count: totalPages, error: String(e) });
+    titleBlocks.push({ page: name, title, board, version: versionShort, page_no: pi + 1, page_count: totalPages, error: String(e), values: {} });
+    titleBlockReadback.push({ page: name, values: {}, error: String(e) });
   }
 
   const frames = lay.frames.flat();
-  for (const f of frames) {
+  const rectById = async (id) => {
     try {
-      const rect = await eda.sch_PrimitiveRectangle.create(f.minX, f.maxY, f.width, f.height, 0, 0, '#1F3864', 'none', 2, 0, 'None');
+      const all = await eda.sch_PrimitiveRectangle.getAll();
+      return (all || []).find((r) => r.getState_PrimitiveId() === id) || null;
+    } catch (e) { return null; }
+  };
+  const rectMatches = (r, f) => r
+    && Math.abs(Number(r.getState_TopLeftX()) - f.minX) <= 1
+    && Math.abs(Number(r.getState_TopLeftY()) - f.maxY) <= 1
+    && Math.abs(Number(r.getState_Width()) - f.width) <= 1
+    && Math.abs(Number(r.getState_Height()) - f.height) <= 1;
+  const createFrameWithReadback = async (f) => {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      let rect = null;
+      try {
+        rect = await eda.sch_PrimitiveRectangle.create(f.minX, f.maxY, f.width, f.height, 0, 0, '#1F3864', 'none', 2, 0, 'None');
+      } catch (e) { note('frame create failed: ' + f.block.key + ' attempt ' + attempt + ' :: ' + e); }
+      const id = rect && rect.getState_PrimitiveId ? rect.getState_PrimitiveId() : null;
+      try { if (rect && rect.done) await rect.done(); } catch (e) { note('frame done failed: ' + f.block.key + ' :: ' + e); }
+      for (let i = 0; i < 16; i++) {
+        let got = id ? await rectById(id) : null;
+        if (!got) {
+          // A retry may have committed the earlier rectangle; accept the same
+          // geometry instead of creating a duplicate.
+          try {
+            const all = await eda.sch_PrimitiveRectangle.getAll();
+            got = (all || []).find((r) => rectMatches(r, f)) || null;
+          } catch (e) { got = null; }
+        }
+        if (got) {
+          return {
+            id: got.getState_PrimitiveId(),
+            left: r1(Number(got.getState_TopLeftX())),
+            top: r1(Number(got.getState_TopLeftY())),
+            width: r1(Number(got.getState_Width())),
+            height: r1(Number(got.getState_Height())),
+          };
+        }
+        await sleep(125);
+      }
+      note('frame readback retry: ' + f.block.key + ' attempt ' + attempt);
+    }
+    return null;
+  };
+  for (const f of frames) {
+    const plan = { page: name, key: f.block.key, left: r1(f.minX), top: r1(f.maxY), width: r1(f.width), height: r1(f.height) };
+    framePlan.push(plan);
+    const rb = await createFrameWithReadback(f);
+    if (!rb) {
+      note('FRAME_MISSING after retries: ' + name + ' / ' + f.block.key);
+      continue;
+    }
+    frameRects.push({ page: name, key: f.block.key, rectId: rb.id, titleId: null, left: rb.left, top: rb.top, width: rb.width, height: rb.height });
+    try {
       const titleText = await eda.sch_PrimitiveText.create(f.minX + 10, f.maxY - 8, f.block.title, 0, '#1F3864', 'Arial', 18, true, false, false, 1);
-      frameRects.push({ page: name, key: f.block.key, rectId: rect && rect.getState_PrimitiveId ? rect.getState_PrimitiveId() : null, titleId: titleText && titleText.getState_PrimitiveId ? titleText.getState_PrimitiveId() : null, left: f.minX, top: f.maxY, width: f.width, height: f.height });
-    } catch (e) { note('frame failed: ' + f.block.key + ' :: ' + e); }
+      if (titleText && titleText.done) { try { await titleText.done(); } catch (e) { note('frame title done failed: ' + f.block.key + ' :: ' + e); } }
+      const last = frameRects[frameRects.length - 1];
+      last.titleId = titleText && titleText.getState_PrimitiveId ? titleText.getState_PrimitiveId() : null;
+    } catch (e) { note('frame title failed: ' + f.block.key + ' :: ' + e); }
   }
+  try {
+    const actualRects = await eda.sch_PrimitiveRectangle.getAll();
+    for (const r of (actualRects || [])) {
+      frameReadback.push({
+        page: name,
+        id: r.getState_PrimitiveId(),
+        left: r1(Number(r.getState_TopLeftX())),
+        top: r1(Number(r.getState_TopLeftY())),
+        width: r1(Number(r.getState_Width())),
+        height: r1(Number(r.getState_Height())),
+      });
+    }
+  } catch (e) { note('frame readback failed: ' + name + ' :: ' + e); }
   // Page info panel in the free area left of the title block.
   try {
     const lines = [
@@ -1703,7 +1863,14 @@ for (let pi = 0; pi < usedPages.length; pi++) {
     b.oy = Math.round((f.minY + (f.height - 26 - boxH(b.content)) / 2 - b.content.minY) / GRID) * GRID;
     f.ox = b.ox; f.oy = b.oy;
   }
-  pageResults.push({ index: pi, name, uuid, layout: lay, frames, components: frames.flatMap((f) => f.block.components), title_block: titleBlocks[pi], info: infoPanels[pi] });
+  pageResults.push({
+    index: pi, name, uuid, layout: lay, frames,
+    components: frames.flatMap((f) => f.block.components),
+    title_block: titleBlocks[pi],
+    title_readback: titleBlockReadback[pi],
+    schematic_name: String((schInfo && schInfo.name) || ''),
+    info: infoPanels[pi],
+  });
 }
 
 // Place every instance.  The planned pin positions are verified afterwards.
@@ -1829,7 +1996,13 @@ for (const pr of pageResults) {
           net: lab.leg.net, x: ax, y: ay, rotation: lab.rotation, mirror: false,
         });
         if (!res || !res.ok) throw new Error('label rejected: ' + JSON.stringify(res && res.error));
-        ports.push({ net: lab.leg.net, page: pr.index, ref: lab.leg.component.designator, pin: lab.leg.geomPin.pinNumber, x: ax, y: ay, rotation: lab.rotation, id: res.value && res.value.primitiveId });
+        const labelId = res.value && (res.value.primitiveId || res.value);
+        let labelBBox = null;
+        try { if (labelId) labelBBox = await eda.sch_Primitive.getPrimitivesBBox([labelId]); } catch (e) { note('label bbox failed: ' + lab.leg.net + ' :: ' + e); }
+        if (!labelBBox || (Number(labelBBox.maxX) - Number(labelBBox.minX) < 1 && Number(labelBBox.maxY) - Number(labelBBox.minY) < 1)) {
+          labelBBox = null; // net-label primitives can report a 0 bbox; use the planned lane box
+        }
+        ports.push({ net: lab.leg.net, page: pr.index, block: b.key, ref: lab.leg.component.designator, pin: lab.leg.geomPin.pinNumber, x: ax, y: ay, rotation: lab.rotation, id: labelId, bbox: labelBBox, plannedBox: lab.box });
       } catch (e) { note('net label failed: ' + lab.leg.net + ' :: ' + e); }
     }
   }
@@ -1843,8 +2016,11 @@ for (const pr of pageResults) {
       const real = pinOf(leg.component.designator, leg.geomPin.pinNumber) || { x: planned.x + (f ? f.ox : 0), y: planned.y + (f ? f.oy : 0) };
       try {
         await ensurePage(pr.index);
-        await eda.sch_PrimitiveComponent.createNetFlag(isGroundNet(name) ? 'Ground' : 'Power', name, real.x, real.y, 0, false);
-        powerFlags.push({ net: name, page: pr.index, x: real.x, y: real.y, ref: leg.component.designator, pin: leg.geomPin.pinNumber });
+        const flag = await eda.sch_PrimitiveComponent.createNetFlag(isGroundNet(name) ? 'Ground' : 'Power', name, real.x, real.y, 0, false);
+        const flagId = flag && flag.getState_PrimitiveId ? flag.getState_PrimitiveId() : null;
+        let flagBBox = null;
+        try { if (flagId) flagBBox = await eda.sch_Primitive.getPrimitivesBBox([flagId]); } catch (e) { note('power flag bbox failed: ' + name + ' :: ' + e); }
+        powerFlags.push({ net: name, page: pr.index, block: leg.component.block, x: real.x, y: real.y, ref: leg.component.designator, pin: leg.geomPin.pinNumber, id: flagId, bbox: flagBBox });
       } catch (e) { note('power flag failed: ' + name + ' :: ' + e); }
     }
   }
@@ -1874,7 +2050,7 @@ for (const c of placedInstances) {
       const info = await eda.dmt_Schematic.getCurrentSchematicInfo();
       const pinfo = await eda.dmt_Schematic.getCurrentSchematicPageInfo();
       const res = await eda.sch_SourcePin.setNoConnect({ projectId: info.parentProjectUuid, schematicName: info.name, pageName: pinfo.name, primitiveId: c.primitiveId, pinId: gp.pinId, noConnect: true });
-      if (res && res.ok) noConnect.push({ ref: c.designator, pin: pin.number, page: c.page });
+      if (res && res.ok) noConnect.push({ ref: c.designator, pin: pin.number, page: c.page, block: c.blockKey, x: pin.x, y: pin.y });
     } catch (e) { note('no-connect failed: ' + key + ' :: ' + e); }
   }
 }
@@ -1887,29 +2063,108 @@ const validation = {
   blockOverlaps: [], clippedComponents: [], componentOverlaps: [], pinMismatch,
   duplicateSegments: [], labelConflicts, gridAudit: { offGrid: [] }, frames: [], wiresReadback: 0,
 };
+const frameContainment = [];
+const frameValidation = { ok: true, pages: [], missing: [], extra: [], overlaps: [], unframed: [], outsidePage: [] };
 const frameRectsByPage = new Map();
 for (const pr of pageResults) frameRectsByPage.set(pr.name, pr.frames);
+const frameBoxOf = (rec) => rec && rec.left != null
+  ? { minX: rec.left, maxX: rec.left + rec.width, minY: rec.top - rec.height, maxY: rec.top }
+  : null;
 for (const pr of pageResults) {
+  const readback = frameReadback.filter((f) => f.page === pr.name);
+  const matched = [];
+  const matchedIds = new Set();
+  for (const f of pr.frames) {
+    const rec = frameRects.find((r) => r.page === pr.name && r.key === f.block.key && !r.missing);
+    let box = frameBoxOf(rec);
+    if (!box) {
+      // Fall back to a geometry match against the real readback.
+      const hit = readback.find((r) => Math.abs(r.left - f.minX) <= 1 && Math.abs(r.top - f.maxY) <= 1 && Math.abs(r.width - f.width) <= 1 && Math.abs(r.height - f.height) <= 1);
+      if (hit) { box = frameBoxOf(hit); matchedIds.add(hit.id); }
+    } else if (rec.rectId) matchedIds.add(rec.rectId);
+    matched.push({ frame: f, box });
+  }
+  const actualBoxes = readback.map((r) => ({ key: r.id, box: frameBoxOf(r) }));
   const overlaps = [];
-  for (let i = 0; i < pr.frames.length; i++) {
-    for (let j = i + 1; j < pr.frames.length; j++) {
-      const A = pr.frames[i], B = pr.frames[j];
-      if (A.minX < B.maxX - 1 && A.maxX > B.minX + 1 && A.minY < B.maxY - 1 && A.maxY > B.minY + 1) overlaps.push({ a: A.block.key, b: B.block.key });
+  const matchedBoxes = matched.filter((m) => m.box);
+  for (let i = 0; i < matchedBoxes.length; i++) {
+    for (let j = i + 1; j < matchedBoxes.length; j++) {
+      const A = matchedBoxes[i].box, B = matchedBoxes[j].box;
+      if (A.minX < B.maxX - 0.5 && A.maxX > B.minX + 0.5 && A.minY < B.maxY - 0.5 && A.maxY > B.minY + 0.5) {
+        overlaps.push({ a: matchedBoxes[i].frame.block.key, b: matchedBoxes[j].frame.block.key });
+      }
     }
   }
   validation.blockOverlaps.push({ page: pr.name, overlaps });
+  const missingKeys = matched.filter((m) => !m.box).map((m) => m.frame.block.key);
+  const extraBoxes = actualBoxes.filter((a) => !matchedIds.has(a.key));
+  const pageArea = { minX: AREA.x0, maxX: AREA.x1, minY: AREA.y0, maxY: AREA.y1 };
+  const outside = actualBoxes.filter((a) => a.box && !boxInside(a.box, pageArea, 0)).map((a) => a.key);
+  for (const k of missingKeys) frameValidation.missing.push({ page: pr.name, key: k });
+  for (const e of extraBoxes) frameValidation.extra.push({ page: pr.name, id: e.key, box: e.box });
+  for (const o of overlaps) frameValidation.overlaps.push({ page: pr.name, ...o });
+  for (const o of outside) frameValidation.outsidePage.push({ page: pr.name, id: o });
+  const boxForBlock = (blockKey) => {
+    const m = matched.find((x) => x.frame.block.key === blockKey);
+    return m && m.box ? m.box : null;
+  };
   for (const f of pr.frames) {
+    const frameBox = boxForBlock(f.block.key);
     const inside = [];
     for (const c of f.block.components) {
       if (c.failed) continue;
       const box = c.bbox || bodyBox({ bx: c.finalX, by: c.finalY, w: c.w, h: c.h, bb: c.bb });
-      const inFrame = boxInside(box, { minX: f.minX, maxX: f.maxX, minY: f.minY, maxY: f.maxY }, 2);
+      const inFrame = !frameBox || boxInside(box, frameBox, 2);
       const inPage = boxInside(box, { minX: 2, maxX: PAGE_W - 2, minY: 2, maxY: PAGE_H - 2 }, 0);
       inside.push({ ref: c.designator, inside: inFrame, bbox: box });
-      if (!inFrame || !inPage) validation.clippedComponents.push({ ref: c.designator, page: pr.name, block: f.block.key, insideBlock: inFrame, insidePage: inPage, bbox: box, frame: { minX: f.minX, maxX: f.maxX, minY: f.minY, maxY: f.maxY } });
+      frameContainment.push({ page: pr.name, kind: 'component', block: f.block.key, ref: c.designator, inside: inFrame && inPage, bbox: box });
+      if (!inFrame || !inPage) validation.clippedComponents.push({ ref: c.designator, page: pr.name, block: f.block.key, insideBlock: inFrame, insidePage: inPage, bbox: box, frame: frameBox });
     }
-    validation.frames.push({ page: pr.name, key: f.block.key, left: r1(f.minX), bottom: r1(f.minY), width: r1(f.width), height: r1(f.height), components: inside.length, all_inside: inside.every((i) => i.inside) });
+    validation.frames.push({
+      page: pr.name, key: f.block.key,
+      left: r1(frameBox ? frameBox.minX : f.minX), bottom: r1(frameBox ? frameBox.minY : f.minY),
+      width: r1(frameBox ? frameBox.maxX - frameBox.minX : f.width), height: r1(frameBox ? frameBox.maxY - frameBox.minY : f.height),
+      components: inside.length, all_inside: inside.every((i) => i.inside), readback: !!frameBox,
+    });
   }
+  // Labels, power flags and no-connect flags must also live inside a real frame.
+  for (const p of ports.filter((x) => x.page === pr.index)) {
+    // Net-label primitives often report a 0 BBox from getPrimitivesBBox; the
+    // planned label box is block-local, so rebuild it in page coordinates from
+    // the real anchor and rotation instead of comparing apples and oranges.
+    const box = p.bbox || labelBox(p.x, p.y, p.net, p.rotation) || { minX: p.x - 5, maxX: p.x + 5, minY: p.y - 5, maxY: p.y + 5 };
+    const fb = boxForBlock(p.block);
+    const inside = !fb || boxInside(box, fb, 2);
+    frameContainment.push({ page: pr.name, kind: 'label', block: p.block, net: p.net, ref: p.ref, pin: p.pin, inside, bbox: box });
+    if (!inside) frameValidation.unframed.push({ page: pr.name, kind: 'label', net: p.net, ref: p.ref, pin: p.pin });
+  }
+  for (const p of powerFlags.filter((x) => x.page === pr.index)) {
+    const pb = p.bbox;
+    const box = pb && (Number(pb.maxX) - Number(pb.minX) > 1 || Number(pb.maxY) - Number(pb.minY) > 1)
+      ? pb
+      : { minX: p.x - 11, maxX: p.x + 11, minY: p.y - 11, maxY: p.y + 11 };
+    const fb = boxForBlock(p.block);
+    const inside = !fb || boxInside(box, fb, 2);
+    frameContainment.push({ page: pr.name, kind: 'power_flag', block: p.block, net: p.net, ref: p.ref, pin: p.pin, inside, bbox: box });
+    if (!inside) frameValidation.unframed.push({ page: pr.name, kind: 'power_flag', net: p.net, ref: p.ref, pin: p.pin });
+  }
+  for (const nc of noConnect.filter((x) => x.page === pr.index)) {
+    const fb = boxForBlock(nc.block);
+    const inside = !fb || (nc.x >= fb.minX - 2 && nc.x <= fb.maxX + 2 && nc.y >= fb.minY - 2 && nc.y <= fb.maxY + 2);
+    frameContainment.push({ page: pr.name, kind: 'no_connect', block: nc.block, ref: nc.ref, pin: nc.pin, inside, x: nc.x, y: nc.y });
+    if (!inside) frameValidation.unframed.push({ page: pr.name, kind: 'no_connect', ref: nc.ref, pin: nc.pin });
+  }
+  frameValidation.pages.push({
+    page: pr.name,
+    planned_frames: pr.frames.length,
+    readback_frames: readback.length,
+    matched_frames: matchedBoxes.length,
+    missing: missingKeys,
+    extra: extraBoxes.length,
+    overlaps,
+    outside_page: outside,
+    unframed: frameContainment.filter((x) => x.page === pr.name && !x.inside).length,
+  });
   let compOverlap = null;
   try { compOverlap = await eda.sch_Document.checkComponentOverlaps(); } catch (e) { note('overlap check failed: ' + e); }
   if (compOverlap) validation.componentOverlaps.push({ page: pr.name, ...compOverlap });
@@ -1917,6 +2172,9 @@ for (const pr of pageResults) {
   try { await eda.dmt_EditorControl.openDocument(pr.uuid); await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 60000 }); allWires = await eda.sch_PrimitiveWire.getAll(); } catch (e) { note('wire readback failed: ' + e); }
   validation.wiresReadback = (validation.wiresReadback || 0) + (allWires || []).length;
 }
+frameValidation.ok = !frameValidation.missing.length && !frameValidation.extra.length && !frameValidation.overlaps.length && !frameValidation.unframed.length && !frameValidation.outsidePage.length;
+validation.frameReadback = frameValidation;
+validation.frameContainment = frameContainment;
 // Planned segment audit: duplicates (same geometry twice) and crossings.
 const allSegs = [];
 for (const w of plannedWires) for (let i = 0; i + 1 < w.pts.length; i++) allSegs.push({ net: w.net, x1: w.pts[i][0], y1: w.pts[i][1], x2: w.pts[i + 1][0], y2: w.pts[i + 1][1], page: w.page });
@@ -2049,7 +2307,11 @@ try {
 netCheck.openCount = netCheck.opens.length;
 netCheck.shortCount = netCheck.shorts.length;
 netCheck.missingCount = netCheck.missing.length;
-netCheck.pass = netCheck.openCount === 0 && netCheck.shortCount === 0 && netCheck.missingCount === 0;
+netCheck.conflictCount = netConflicts.length;
+netCheck.netConflicts = netConflicts;
+// A conflict is never a pass: conflicting pins are excluded from all expected
+// nets, so the net check must fail until the spec is re-planned.
+netCheck.pass = netCheck.openCount === 0 && netCheck.shortCount === 0 && netCheck.missingCount === 0 && netCheck.conflictCount === 0;
 
 // ---------------------------------------------------------------------------
 // 21. ERC + SVG export
@@ -2099,7 +2361,8 @@ await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 90000 }).catch(() =
     ercSummary.byType[item.type] = (ercSummary.byType[item.type] || 0) + 1;
     if (item.type === 'fatalError' || item.type === 'error' || /SHORT|ONENETNAME|GLOBALNET|IRREFDES|REPEATREFDES/i.test(item.rule)) ercSummary.severe.push({ type: item.type, rule: item.rule, page: item.page, net: item.net || '' });
   }
-  ercSummary.pass = ercSummary.fatal === 0 && ercSummary.error === 0 && ercSummary.severe.length === 0;
+  ercSummary.netConflictCount = netConflicts.length;
+  ercSummary.pass = ercSummary.fatal === 0 && ercSummary.error === 0 && ercSummary.severe.length === 0 && netConflicts.length === 0;
   for (const pr of pageResults) pr.erc = mapped.filter((v) => (v.pages || []).includes(pr.name) || (v.pages || []).length === 0);
 }
 const svgExport = { name: null, b64: null, isZip: false };
@@ -2153,7 +2416,10 @@ return {
   title: meta.title,
   boardName: meta.board_name,
   version: meta.version,
+  schematicName: String((schInfo && schInfo.name) || ''),
+  schematicNameResolved,
   titleBlocks,
+  titleBlockReadback,
   pages: pageResults.map((pr) => ({
     name: pr.name, pageUuid: pr.uuid,
     count: pr.frames.reduce((a, f) => a + f.block.components.filter((c) => !c.failed).length, 0),
@@ -2161,13 +2427,20 @@ return {
     labels: ports.filter((p) => p.page === pr.index).length,
     wires: plannedWires.filter((w) => w.page === pr.index).length,
     powerFlags: powerFlags.filter((p) => p.page === pr.index).length,
-    blocks: pr.frames.map((f) => ({
-      key: f.block.key, title: f.block.title, left: r1(f.minX), top: r1(f.maxY), width: r1(f.width), height: r1(f.height),
-      content: { width: r1(boxW(f.block.content)), height: r1(boxH(f.block.content)) },
-      refs: f.block.components.filter((c) => !c.failed).map((c) => c.designator),
-    })),
+    blocks: pr.frames.map((f) => {
+      const rec = frameRects.find((r) => r.page === pr.name && r.key === f.block.key && !r.missing);
+      return {
+        key: f.block.key, title: f.block.title,
+        left: r1(rec ? rec.left : f.minX), top: r1(rec ? rec.top : f.maxY),
+        width: r1(rec ? rec.width : f.width), height: r1(rec ? rec.height : f.height),
+        content: { width: r1(boxW(f.block.content)), height: r1(boxH(f.block.content)) },
+        refs: f.block.components.filter((c) => !c.failed).map((c) => c.designator),
+        frame_readback: !!rec,
+      };
+    }),
     components: pageComponentReport(pr),
     title_block: pr.title_block || null,
+    title_readback: pr.title_readback || null,
     info_panel: pr.info || null,
     erc: pr.erc,
   })),
@@ -2185,14 +2458,20 @@ return {
   wires: plannedWires.length,
   plannedWires,
   frameRects,
+  framePlan,
+  frameReadback,
+  frameValidation,
+  frameContainment,
   connectivity: {
     directNets: [...new Map(connectivityPlan.directNets.map((d) => [d.net, d])).values()],
     directNetCount: directNetNames.length,
     localBranches: connectivityPlan.localBranches,
     failedRoutes: connectivityPlan.failedRoutes,
     labelConflicts,
+    labelMinDistance: connectivityPlan.labelMinDistance,
+    labelsAtPin: connectivityPlan.labelsAtPin,
     singlePinNets: singlePiNetNets,
-    labelsByBlock: activeBlocks.map((b) => ({ block: b.key, labels: b.labels.length, wires: b.wirePaths.length })),
+    labelsByBlock: activeBlocks.map((b) => ({ block: b.key, labels: b.labels.length, wires: b.wirePaths.length, label_min_distance: b.labelMinDistance, labels_at_pin: b.labelsAtPin })),
   },
   missing,
   pendingMcu,

@@ -17,9 +17,15 @@ const state = {
   noticeSeq: 0,
   dismissed: new Set(loadDismissed()),
   agentView: null,
+  agentGroupOpen: false,
   mcuSelection: null,
+  mcuBusy: false,
+  mcuError: "",
   pendingEdaRegen: false,
+  noticeDetailKey: null,
 };
+
+const REASONING_LABELS = { max: "Max", high: "High", low: "Low", off: "Off" };
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
@@ -59,6 +65,11 @@ function esc(value) {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#39;");
+}
+
+function effortLabel(value) {
+  const key = String(value || "max").toLowerCase();
+  return REASONING_LABELS[key] || "Max";
 }
 
 async function api(path, options = {}) {
@@ -139,6 +150,16 @@ function upsertNotice(notice) {
   return item;
 }
 
+function noticeSummary(notice) {
+  const raw = String(notice.summary || notice.text || "").replace(/\s+/g, " ").trim();
+  if (raw.length > 190) return `${raw.slice(0, 189)}…`;
+  return raw || "（无摘要）";
+}
+
+function noticeDetailText(notice) {
+  return String(notice.detail || notice.text || "").trim();
+}
+
 function renderNotices() {
   const stack = $("#noticeStack");
   const list = $("#noticeList");
@@ -146,29 +167,34 @@ function renderNotices() {
   if (!state.notices.length) {
     stack.hidden = true;
     list.innerHTML = "";
+    state.noticeDetailKey = null;
+    const panel = $("#noticeDetail");
+    if (panel) panel.hidden = true;
     return;
   }
   stack.hidden = false;
-  $("#noticeCount").textContent = String(state.notices.length);
   list.innerHTML = state.notices.map((notice) => {
     const level = notice.level || "info";
+    const showDetail = !!noticeDetailText(notice);
     const action = notice.action && typeof notice.action.run === "function"
-      ? `<div class="notice-actions"><button class="notice-action" type="button" data-notice-action="${esc(notice.id)}">${esc(notice.action.label || "处理")}</button></div>`
+      ? `<button class="notice-action" type="button" data-notice-action="${esc(notice.id)}">${esc(notice.action.label || "处理")}</button>`
       : "";
     return `
       <article class="notice-card" data-level="${esc(level)}" data-id="${esc(notice.id)}"
-        title="${esc([notice.title, notice.text].filter(Boolean).join("\n"))}">
-        <div class="notice-top">
-          <span class="notice-tag">${esc(notice.tag || LEVEL_LABEL[level] || "通知")}</span>
-          <span class="notice-time">${esc(notice.time || clockLabel(notice.at))}</span>
-        </div>
-        <button class="notice-close" type="button" data-notice-close="${esc(notice.id)}" aria-label="关闭通知">×</button>
-        <p class="notice-text">${esc(notice.text || "")}</p>
+        title="${esc([notice.title, noticeDetailText(notice)].filter(Boolean).join("\n"))}">
+        <span class="notice-tag">${esc(notice.tag || LEVEL_LABEL[level] || "通知")}</span>
+        <span class="notice-summary">${esc(noticeSummary(notice))}</span>
+        <span class="notice-time">${esc(notice.time || clockLabel(notice.at))}</span>
         ${action}
+        ${showDetail ? `<button class="notice-detail-btn" type="button" data-notice-detail="${esc(notice.id)}">详情</button>` : ""}
+        <button class="notice-close" type="button" data-notice-close="${esc(notice.id)}" aria-label="关闭通知">×</button>
       </article>`;
   }).join("");
   $$("[data-notice-close]").forEach((el) => {
     el.addEventListener("click", () => dismissNoticeById(el.dataset.noticeClose));
+  });
+  $$("[data-notice-detail]").forEach((el) => {
+    el.addEventListener("click", () => openNoticeDetail(el.dataset.noticeDetail));
   });
   $$("[data-notice-action]").forEach((el) => {
     el.addEventListener("click", () => {
@@ -180,17 +206,44 @@ function renderNotices() {
       run();
     });
   });
+  renderNoticeDetail();
+}
+
+function renderNoticeDetail() {
+  const panel = $("#noticeDetail");
+  if (!panel) return;
+  const notice = state.notices.find((item) => item.id === state.noticeDetailKey);
+  if (!notice) {
+    state.noticeDetailKey = null;
+    panel.hidden = true;
+    return;
+  }
+  const level = notice.level || "info";
+  panel.dataset.level = level;
+  panel.hidden = false;
+  $("#noticeDetailTag").textContent = notice.tag || LEVEL_LABEL[level] || "通知";
+  $("#noticeDetailTitle").textContent = notice.title || "通知详情";
+  $("#noticeDetailTime").textContent = notice.time || clockLabel(notice.at);
+  $("#noticeDetailBody").textContent = noticeDetailText(notice) || noticeSummary(notice);
+}
+
+function openNoticeDetail(id) {
+  state.noticeDetailKey = id;
+  renderNoticeDetail();
 }
 
 function dismissNoticeById(id) {
   const notice = state.notices.find((item) => item.id === id);
   if (!notice) return;
   if (notice.source === "gate") state.gateNotice = null;
-  if (notice.key && (notice.source === "eda" || notice.source === "mcu")) {
+  if (notice.key) {
+    // Remember closures for this browser session by stable message/notice key,
+    // so a polling render cannot resurrect a notice the user already closed.
     state.dismissed.add(notice.key);
     persistDismissed();
   }
   removeNotice(id);
+  if (state.noticeDetailKey === id) state.noticeDetailKey = null;
   renderNotices();
 }
 
@@ -205,6 +258,8 @@ function toast(message, level = "info", options = {}) {
     tag: options.tag || LEVEL_LABEL[level] || "通知",
     level,
     text: message,
+    summary: options.summary || message,
+    detail: options.detail || "",
     title: options.title || "",
     action: options.action || null,
     ttl: options.ttl ?? (level === "danger" ? 0 : 5200),
@@ -290,13 +345,22 @@ async function refreshEdaStatus(force = false) {
 function modeNotice() {
   const { mode, info, status } = edaModeView();
   if (mode !== "offline" && mode !== "half-offline") return null;
+  const summary = mode === "offline"
+    ? "嘉立创 EDA 全离线：在线器件库不可用，请切换半离线/在线"
+    : "嘉立创 EDA 半离线：在线器件库可用，离线工程照常";
   return {
     kind: "eda",
     key: `eda:${mode}`,
     tag: mode === "offline" ? "EDA 全离线" : "EDA 半离线",
     level: info.level,
-    text: `当前嘉立创 EDA 为${info.label}模式：${info.detail}`,
-    title: status?.checked_at ? `实时检测于 ${status.checked_at} · 点击右侧 × 关闭本次提示` : "",
+    summary,
+    detail: [
+      `当前模式：${info.label}`,
+      info.detail,
+      status?.checked_at ? `实时检测：${status.checked_at}` : "",
+      status?.source ? `来源：${status.source}` : "",
+    ].filter(Boolean).join("\n"),
+    title: "嘉立创 EDA 运行模式",
   };
 }
 
@@ -306,15 +370,25 @@ function gateNotice(gate, options = {}) {
   const ids = gate.missing.map((item) => item.id).sort().join(",");
   const stageTitle = gate.stage_title || gate.stage || "";
   const blockingTitle = options.blockingTitle || "";
-  const text = blockingTitle
-    ? `无法进入「${blockingTitle}」：上一阶段「${stageTitle}」缺少 ${names}，已阻止继续。`
-    : `「${stageTitle}」缺少必需产物：${names}，已阻止继续。`;
+  const summary = blockingTitle
+    ? `阶段门：无法进入「${blockingTitle}」，上一阶段「${stageTitle}」缺少 ${gate.missing.length} 项必需产物`
+    : `阶段门：「${stageTitle}」缺少 ${gate.missing.length} 项必需产物，已阻止继续`;
+  const detail = [
+    blockingTitle ? `目标阶段：${blockingTitle}` : "",
+    `当前阶段：${stageTitle}`,
+    `缺少必需产物（${gate.missing.length}）：`,
+    ...gate.missing.map((item, index) => `  ${index + 1}. ${item.label || item.id}（${item.id || ""}）`),
+    "补齐前不能通过本阶段，也不能进入下一步。",
+  ].filter(Boolean).join("\n");
   return {
     kind: "gate",
     key: `gate:${state.project?.id || ""}:${gate.stage}:${ids}`,
     tag: "阶段门",
     level: "danger",
-    text,
+    summary,
+    detail,
+    text: detail,
+    title: "阶段门禁阻止继续",
     action: options.action || null,
   };
 }
@@ -337,22 +411,49 @@ function mcuNotice() {
   const requested = pending.requested || {};
   const candidates = Array.isArray(pending.candidates) ? pending.candidates : [];
   const key = `mcu:${state.project?.id || ""}:${requested.mpn || ""}:${candidates.map((c) => c.mpn || c.lcsc).join(",")}`;
+  const label = `${requested.mpn || "未命名"}${requested.lcsc ? ` / ${requested.lcsc}` : ""}`;
   return {
     kind: "mcu",
     key,
     tag: "主控待确认",
     level: "warning",
-    text: [
-      `主控 ${requested.mpn || "未命名"}${requested.lcsc ? ` / ${requested.lcsc}` : ""} 未精确命中，需要你确认。`,
+    summary: `主控 ${label} 未精确命中，需要确认${candidates.length ? `（${candidates.length} 个候选）` : "（无候选）"}`,
+    detail: [
+      `请求主控：${label}${requested.package ? ` · ${requested.package}` : ""}`,
+      pending.reason || "精确 MPN 未在嘉立创 EDA 系统库中命中；主控不会自动替换。",
       candidates.length
-        ? `候选：${candidates.map((c) => `${c.mpn || "?"}${c.lcsc ? ` / ${c.lcsc}` : ""}`).join("；")}`
+        ? `候选（${candidates.length}）：\n${candidates.map((c, i) => `  ${i + 1}. ${c.mpn || "?"}${c.lcsc ? ` / ${c.lcsc}` : ""}${c.package ? ` · ${c.package}` : ""}`).join("\n")}`
         : "后端未给出候选，请上传符号或直接换主控。",
-      "主控不会自动替换。",
-    ].join(" "),
+      "点击卡片中的候选会直接提交确认并重新生成 EDA；点“查看候选”可先看详情。",
+    ].join("\n"),
+    title: "主控待确认",
     action: {
-      label: "确认主控",
+      label: "查看候选",
       run: () => openMcuModal(candidates[0] || null, { mode: candidates.length ? "select" : "upload" }),
     },
+  };
+}
+
+function mcuResultNotice() {
+  const project = state.project;
+  const result = project?.mcu_choice_result;
+  if (!project || !result || result.ok !== false) return null;
+  const choice = result.choice || {};
+  const label = `${choice.mpn || choice.lcsc || "主控"}`;
+  const key = `mcu-result:${project.id}:${result.at || result.error || "error"}`;
+  return {
+    kind: "mcu-result",
+    key,
+    tag: "主控重建失败",
+    level: "danger",
+    summary: `主控确认失败：${String(result.error || "EDA 重建未成功").slice(0, 120)}`,
+    detail: [
+      `主控：${label}${choice.package ? ` · ${choice.package}` : ""}`,
+      `source：${choice.source || "user_selection"}`,
+      `错误：${result.error || "未知错误"}`,
+      result.pending_mcu ? "pending 仍然保留，可以换一个候选或上传符号后重试。" : "",
+    ].filter(Boolean).join("\n"),
+    title: "主控确认后的 EDA 重建失败",
   };
 }
 
@@ -379,6 +480,14 @@ function syncPersistentNotices() {
   if (mcu && !state.dismissed.has(mcu.key)) {
     upsertNotice({ ...mcu, source: "mcu", sticky: true, ttl: 0 });
   }
+
+  const mcuResult = mcuResultNotice();
+  for (const item of [...state.notices]) {
+    if (item.source === "mcu-result" && item.key !== mcuResult?.key) removeNotice(item.id);
+  }
+  if (mcuResult && !state.dismissed.has(mcuResult.key)) {
+    upsertNotice({ ...mcuResult, source: "mcu-result", sticky: true, ttl: 0 });
+  }
 }
 
 function renderNotice() {
@@ -400,7 +509,13 @@ function handleBlocked(err, retry = null) {
 
 function handleApiError(err) {
   if (err?.status === 409 && handleBlocked(err)) return;
-  toast(err?.message || "操作失败", "danger");
+  const detail = err?.data && typeof err.data === "object"
+    ? JSON.stringify(err.data, null, 2)
+    : String(err?.message || err || "");
+  toast(err?.message || "操作失败", "danger", {
+    summary: `操作失败：${err?.message || "未知错误"}`,
+    detail,
+  });
 }
 
 /* --- collapsible workflow rail --------------------------------------------- */
@@ -457,27 +572,73 @@ function isMainConversation(message) {
   return agentOf(message).role === "main";
 }
 
+/* Tool/script text is deliberately not conversation. Fenced code blocks and
+   explicit tool/code message kinds are removed before rendering, while every
+   actual text/log summary is kept in full. */
+function textOutput(content) {
+  const raw = String(content ?? "");
+  if (!raw.trim()) return "";
+  return raw
+    .replace(/```[\s\S]*?```/g, "")
+    .replace(/<\/?(?:script|style)\b[^>]*>[\s\S]*?<\/?(?:script|style)>/gi, "")
+    .trim();
+}
+
+function isTextMessage(message) {
+  if (!message || typeof message !== "object") return false;
+  const kind = String(message.kind || message.type || "").toLowerCase();
+  if (["tool_call", "tool_result", "tool-result", "code", "script", "command", "json"].includes(kind)) return false;
+  return !!textOutput(message.content);
+}
+
+function agentMessages(row) {
+  const messages = state.project?.messages || [];
+  return (row.message_indexes || [])
+    .map((index) => messages[index])
+    .filter(isTextMessage)
+    .map((message) => ({ message, text: textOutput(message.content) }));
+}
+
 function subagentRows() {
   const project = state.project;
   if (!project) return [];
-  if (Array.isArray(project.subagents)) return project.subagents;
-  const groups = new Map();
-  (project.messages || []).forEach((message, index) => {
-    const agent = agentOf(message);
-    if (agent.role !== "tool" && agent.role !== "subagent") return;
-    if (!groups.has(agent.id)) {
-      groups.set(agent.id, {
-        id: agent.id, name: agent.name, role: agent.role, provider: agent.provider || "",
-        message_indexes: [], run_indexes: [], status: "done", current: "",
-        message_count: 0, run_count: 0,
-      });
+  let rows;
+  if (Array.isArray(project.subagents) && project.subagents.length) {
+    rows = project.subagents.map((row) => ({
+      ...row,
+      message_indexes: Array.isArray(row.message_indexes) ? row.message_indexes : [],
+      run_indexes: Array.isArray(row.run_indexes) ? row.run_indexes : [],
+    }));
+  } else {
+    const groups = new Map();
+    (project.messages || []).forEach((message, index) => {
+      const agent = agentOf(message);
+      if (agent.role !== "tool" && agent.role !== "subagent") return;
+      if (!groups.has(agent.id)) {
+        groups.set(agent.id, {
+          id: agent.id, name: agent.name, role: agent.role, provider: agent.provider || "",
+          message_indexes: [], run_indexes: [], status: "done", current: "",
+          message_count: 0, run_count: 0,
+        });
+      }
+      const group = groups.get(agent.id);
+      group.message_indexes.push(index);
+      group.message_count += 1;
+      group.current = " ".join(textOutput(message.content).split());
+    });
+    rows = [...groups.values()];
+  }
+  for (const row of rows) {
+    const msgs = agentMessages(row);
+    row.text_count = msgs.length;
+    if (!row.current && msgs.length) {
+      row.current = " ".join(msgs[msgs.length - 1].text.split());
     }
-    const group = groups.get(agent.id);
-    group.message_indexes.push(index);
-    group.message_count += 1;
-    group.current = " ".join(String(message.content || "").split());
-  });
-  return [...groups.values()];
+    if (!row.current) row.current = row.status === "running" ? "正在运行" : "暂无输出";
+  }
+  const order = { running: 0, error: 1, done: 2 };
+  rows.sort((a, b) => (order[a.status] ?? 3) - (order[b.status] ?? 3));
+  return rows;
 }
 
 function agentStatusLabel(status) {
@@ -489,7 +650,12 @@ function agentStatusLabel(status) {
 function pendingMcu() {
   const project = state.project;
   if (!project) return null;
-  if (project.pending_mcu && typeof project.pending_mcu === "object") return project.pending_mcu;
+  // Every API project view includes pending_mcu explicitly (object or null),
+  // so an explicit null is authoritative. Only legacy payloads without the key
+  // fall back to scanning artifact contents.
+  if (Object.prototype.hasOwnProperty.call(project, "pending_mcu")) {
+    return project.pending_mcu && typeof project.pending_mcu === "object" ? project.pending_mcu : null;
+  }
   for (const artifacts of Object.values(project.artifacts || {})) {
     for (const artifact of artifacts || []) {
       const content = artifact?.content;
@@ -508,18 +674,21 @@ function renderMcuCard() {
   if (!pending) {
     card.hidden = true;
     card.innerHTML = "";
+    renderMcuActions();
     return;
   }
   const requested = pending.requested || {};
   const candidates = Array.isArray(pending.candidates) ? pending.candidates : [];
   const rows = candidates.map((candidate, index) => `
-    <div class="mcu-candidate">
-      <div>
+    <button class="mcu-candidate" type="button" data-mcu-candidate="${index}"
+      title="直接提交 ${esc(candidate.mpn || candidate.lcsc || "该候选")} 并重新生成 EDA">
+      <span>
         <strong>${esc(candidate.mpn || "未命名 MPN")}${candidate.lcsc ? ` / ${esc(candidate.lcsc)}` : ""}</strong>
         <small>${esc([candidate.package, candidate.manufacturer, candidate.description].filter(Boolean).join(" · ") || "无更多信息")}</small>
-      </div>
-      <button class="mcu-use" type="button" data-mcu-candidate="${index}">使用此候选</button>
-    </div>`).join("");
+      </span>
+      <span class="mcu-use">点击确认</span>
+    </button>`).join("");
+  const statusClass = state.mcuBusy ? " busy" : state.mcuError ? " error" : "";
   card.innerHTML = `
     <div class="mcu-head">
       <strong>主控待确认</strong>
@@ -529,21 +698,50 @@ function renderMcuCard() {
     <p class="mcu-reason">${esc(pending.reason || "精确 MPN 未在嘉立创 EDA 系统库中命中；主控不会自动替换。")}</p>
     ${rows || `<p class="mcu-reason">后端没有给出候选型号。请上传符号后填写精确 MPN/LCSC，或直接换主控。</p>`}
     <div class="mcu-actions">
-      <button class="btn ghost" type="button" id="mcuUploadBtn">上传符号</button>
-      <button class="btn ghost" type="button" id="mcuChangeBtn">换主控</button>
-      ${candidates.length ? `<button class="btn ghost" type="button" id="mcuDetailBtn">查看候选</button>` : ""}
-    </div>`;
+      ${candidates.length ? `<button class="btn primary" type="button" id="mcuDetailBtn">查看候选</button>` : ""}
+    </div>
+    <p class="mcu-card-status${statusClass}" id="mcuCardStatus">${state.mcuBusy
+      ? "正在提交确认，等待后端启动 EDA 重建…"
+      : state.mcuError
+        ? `提交失败：${esc(state.mcuError.split("\n")[0])}`
+        : "点击候选可直接确认并重新生成；底部三个操作按钮固定可用。"}</p>`;
   card.hidden = false;
   $$("[data-mcu-candidate]").forEach((el) => {
-    el.addEventListener("click", () => openMcuModal(candidates[Number(el.dataset.mcuCandidate)] || null, { mode: "select" }));
+    el.disabled = state.mcuBusy;
+    el.addEventListener("click", () => submitMcuCandidate(Number(el.dataset.mcuCandidate)));
   });
-  $("#mcuUploadBtn")?.addEventListener("click", () => openMcuModal(null, { mode: "upload" }));
   $("#mcuDetailBtn")?.addEventListener("click", () => openMcuModal(candidates[0] || null, { mode: "select" }));
-  $("#mcuChangeBtn")?.addEventListener("click", () => {
-    const current = requested.mpn || "当前主控";
-    $("#messageInput").value = `换个主控：${current} 不合适，改为 `;
-    $("#messageInput").focus();
-  });
+  renderMcuActions();
+}
+
+function mcuChoiceFromCandidate(candidate) {
+  return {
+    mpn: String(candidate?.mpn || "").trim(),
+    lcsc: String(candidate?.lcsc || "").trim(),
+    package: String(candidate?.package || "").trim(),
+    pins: candidate?.pin_count ?? candidate?.pins ?? "",
+    source: "user_selection",
+  };
+}
+
+function renderMcuActions() {
+  const bar = $("#mcuFixedActions");
+  if (!bar) return;
+  const pending = pendingMcu();
+  const modalOpen = !$("#mcuModal").hidden;
+  const candidates = Array.isArray(pending?.candidates) ? pending.candidates : [];
+  bar.hidden = !(pending || modalOpen);
+  if (bar.hidden) return;
+  const selection = state.mcuSelection;
+  const label = pending?.requested?.mpn || pending?.requested?.lcsc
+    || selection?.choice?.mpn || selection?.choice?.lcsc || "手动主控";
+  $("#mcuFixedNote").textContent = state.mcuBusy
+    ? `正在提交 ${label}，等待后端返回…`
+    : `${pending ? "主控待确认" : "手动确认"}：${label}${candidates.length ? ` · ${candidates.length} 个候选` : " · 无候选"} · 按钮固定在视口底部`;
+  const use = $("#mcuFixedUse");
+  use.disabled = state.mcuBusy || (!candidates.length && !modalOpen);
+  use.textContent = state.mcuBusy ? "提交中…" : "使用此候选";
+  use.title = "提交所选候选并重新生成嘉立创 EDA";
 }
 
 function openMcuModal(candidate = null, { mode = "select" } = {}) {
@@ -556,6 +754,7 @@ function openMcuModal(candidate = null, { mode = "select" } = {}) {
     package: requested.package || "",
     pins: requested.pin_count || "",
   };
+  state.mcuError = "";
   state.mcuSelection = {
     mode,
     choice: {
@@ -568,6 +767,7 @@ function openMcuModal(candidate = null, { mode = "select" } = {}) {
   };
   renderMcuModal();
   $("#mcuModal").hidden = false;
+  renderMcuActions();
 }
 
 function renderMcuModal() {
@@ -612,6 +812,7 @@ function renderMcuModal() {
         pins: candidate.pin_count ?? "",
         source: "user_selection",
       };
+      state.mcuError = "";
       renderMcuModal();
     });
   });
@@ -620,37 +821,39 @@ function renderMcuModal() {
       const map = { mcuMpn: "mpn", mcuLcsc: "lcsc", mcuPackage: "package", mcuPins: "pins" };
       selection.choice[map[id]] = $("#" + id).value;
       selection.choice.source = selection.mode === "upload" ? "user_upload" : "user_selection";
+      renderMcuActions();
     });
   });
-  $("#mcuConfirmBtn").onclick = confirmMcuSelection;
+  const error = $("#mcuModalError");
+  if (error) {
+    error.hidden = !state.mcuError;
+    error.textContent = state.mcuError || "";
+  }
+  renderMcuActions();
 }
 
-async function confirmMcuSelection() {
-  if (!state.project || !state.mcuSelection) return;
-  const choice = { ...state.mcuSelection.choice };
-  choice.mpn = String(choice.mpn || "").trim();
-  choice.lcsc = String(choice.lcsc || "").trim();
-  choice.package = String(choice.package || "").trim();
-  if (!choice.mpn && !choice.lcsc) {
+async function submitMcuChoice(choice, { label = "" } = {}) {
+  if (!state.project || state.mcuBusy) return;
+  const payload = {
+    mpn: String(choice.mpn || "").trim(),
+    lcsc: String(choice.lcsc || "").trim(),
+    package: String(choice.package || "").trim(),
+    pins: choice.pins === "" || choice.pins == null ? null : Number(choice.pins),
+    source: String(choice.source || "user_selection"),
+    regenerate: true,
+  };
+  if (!payload.mpn && !payload.lcsc) {
     toast("至少填写 MPN 或 LCSC；主控不能只靠封装确认。", "warning");
     return;
   }
-  const button = $("#mcuConfirmBtn");
-  if (button) {
-    button.disabled = true;
-    button.textContent = "正在提交…";
-  }
+  state.mcuBusy = true;
+  state.mcuError = "";
+  renderMcuCard();
+  renderMcuActions();
   try {
     const res = await api(`/api/projects/${encodeURIComponent(state.project.id)}/eda/select-mcu`, {
       method: "POST",
-      body: JSON.stringify({
-        mpn: choice.mpn,
-        lcsc: choice.lcsc,
-        package: choice.package,
-        pins: choice.pins === "" || choice.pins == null ? null : Number(choice.pins),
-        source: state.mcuSelection.mode === "upload" ? "user_upload" : "user_selection",
-        regenerate: true,
-      }),
+      body: JSON.stringify(payload),
     });
     state.project = res.project || state.project;
     state.mcuSelection = null;
@@ -659,18 +862,58 @@ async function confirmMcuSelection() {
     renderAll();
     if (res.started) {
       startPolling();
-      toast(`已确认主控 ${choice.mpn || choice.lcsc}，正在重新生成 EDA`, "ok");
+      toast(`已确认主控 ${label || payload.mpn || payload.lcsc}，正在重新生成 EDA`, "info", {
+        summary: `主控已确认：${label || payload.mpn || payload.lcsc} · 正在重新生成 EDA`,
+        detail: [
+          `MPN：${payload.mpn || "—"}`,
+          `LCSC：${payload.lcsc || "—"}`,
+          `封装：${payload.package || "—"}`,
+          `source：${payload.source}`,
+          "pending 已提交；后台正在重建嘉立创 EDA 原理图，完成或失败会继续反馈。",
+        ].join("\n"),
+      });
+    } else if (res.pending_mcu || pendingMcu()) {
+      toast("主控已保存，但 EDA 仍未精确命中；pending 保留", "warning", {
+        summary: `主控已保存但未落位：${label || payload.mpn || payload.lcsc}，pending 保留`,
+        detail: JSON.stringify(res.pending_mcu || pendingMcu(), null, 2),
+      });
     } else {
       toast("主控选择已保存；后端没有启动重新生成。", "warning");
     }
   } catch (err) {
-    toast(`主控确认失败：${err.message}`, "danger");
+    state.mcuError = `${err.message}${err.data ? `\n${JSON.stringify(err.data, null, 2)}` : ""}`;
+    const detail = err.data && typeof err.data === "object"
+      ? JSON.stringify(err.data, null, 2)
+      : String(err.message || err);
+    toast(`主控确认失败：${err.message}`, "danger", {
+      summary: `主控确认失败：${err.message}`,
+      detail,
+    });
   } finally {
-    if (button) {
-      button.disabled = false;
-      button.textContent = "确认并重新生成 EDA";
-    }
+    state.mcuBusy = false;
+    renderMcuCard();
+    renderMcuActions();
+    if (!$("#mcuModal").hidden) renderMcuModal();
   }
+}
+
+function submitMcuCandidate(index) {
+  const pending = pendingMcu();
+  const candidates = Array.isArray(pending?.candidates) ? pending.candidates : [];
+  const candidate = candidates[index];
+  if (!candidate) {
+    openMcuModal(null, { mode: "upload" });
+    return;
+  }
+  submitMcuChoice(mcuChoiceFromCandidate(candidate), { label: candidate.mpn || candidate.lcsc || "" });
+}
+
+function confirmMcuSelection() {
+  if (!state.mcuSelection) return;
+  submitMcuChoice(
+    { ...state.mcuSelection.choice },
+    { label: state.mcuSelection.choice.mpn || state.mcuSelection.choice.lcsc },
+  );
 }
 
 function stageOf(id) {
@@ -706,9 +949,15 @@ function renderTop() {
   const modelChip = $("#modelChip");
   const hasKey = !!s.has_key;
   const provider = s.provider || "demo";
-  modelChip.className = hasKey && provider !== "demo" ? "chip ok" : "chip";
-  modelChip.innerHTML = `<i class="dot"></i> ${hasKey && provider !== "demo" ? esc(provider.toUpperCase()) : "DEMO"}`;
-  modelChip.title = s.model ? `${s.model}${hasKey ? "" : "（未配置 Key）"}` : "";
+  const effort = effortLabel(s.reasoning_effort);
+  const live = hasKey && provider !== "demo";
+  modelChip.className = live ? "chip ok" : "chip";
+  modelChip.innerHTML = `<i class="dot"></i> ${live ? `${esc(provider.toUpperCase())} · ${esc(effort)}` : "DEMO"}`;
+  modelChip.title = [
+    `模型：${s.model || "demo"}`,
+    `思考深度：${effort}`,
+    hasKey ? "" : "未配置 Key",
+  ].filter(Boolean).join(" · ");
 
   const runChip = $("#runChip");
   if (!p) {
@@ -842,12 +1091,16 @@ function formatCount(value) {
 
 function renderRuntime() {
   const r = state.project?.runtime;
+  const settings = state.settings || {};
   if (!r) {
-    $("#runtimeModel").textContent = "Demo Agent";
-    $("#runtimeTarget").textContent = "TARGET DeepSeek-V4.1-Flash";
-    $("#runtimeEffort").textContent = "MAX";
-    $("#runtimeMode").textContent = "DEMO";
-    $("#runtimeMode").className = "runtime-mode";
+    const live = !!settings.has_key && (settings.provider || "demo") !== "demo";
+    const effort = effortLabel(settings.reasoning_effort);
+    $("#runtimeModel").textContent = live ? (settings.model || "Model") : "Demo Agent";
+    $("#runtimeTarget").textContent = `TARGET ${settings.model || "demo"}`;
+    $("#runtimeEffort").textContent = effort;
+    $("#runtimeEffort").title = `思考深度：${effort}（请求按 provider 适配）`;
+    $("#runtimeMode").textContent = live ? "LIVE" : "DEMO";
+    $("#runtimeMode").className = `runtime-mode${live ? " live" : ""}`;
     $("#runtimeRounds").textContent = "0";
     $("#runtimeSteps").textContent = "0";
     $("#runtimeTps").textContent = "—";
@@ -859,9 +1112,14 @@ function renderRuntime() {
   }
   const model = r.model || {};
   const session = r.session || {};
-  $("#runtimeModel").textContent = model.display || "Demo Agent";
-  $("#runtimeTarget").textContent = `TARGET ${model.target || "DeepSeek-V4.1-Flash"}`;
-  $("#runtimeEffort").textContent = String(model.effort || "Max").toUpperCase();
+  const effort = model.effort || effortLabel(model.reasoning_effort || settings.reasoning_effort);
+  const modelName = model.model || settings.model || model.display || "Demo Agent";
+  $("#runtimeModel").textContent = model.demo ? "Demo Agent" : modelName;
+  $("#runtimeModel").title = model.demo ? "Demo 模式，无模型调用" : `当前模型：${modelName}`;
+  $("#runtimeTarget").textContent = `TARGET ${model.demo ? (model.target || "demo") : modelName}`;
+  $("#runtimeEffort").textContent = String(effort || "Max");
+  $("#runtimeEffort").title = `思考深度：${effort || "Max"}（请求按 provider 适配；不支持时自动降级）`;
+  $("#runtimeEffort").dataset.effort = String(model.reasoning_effort || settings.reasoning_effort || "max");
   $("#runtimeMode").textContent = model.demo ? "DEMO" : "LIVE";
   $("#runtimeMode").className = `runtime-mode${model.demo ? "" : " live"}`;
   $("#runtimeRounds").textContent = formatCount(session.rounds);
@@ -884,36 +1142,67 @@ function renderRuntime() {
     </div>`).join("");
 }
 
+function agentMessageHtml(agent, entry) {
+  const message = entry.message;
+  return `
+    <div class="agent-group-msg">
+      <div class="who">${esc(agent.name || agent.id)}${message.provider ? ` · ${esc(message.provider)}` : ""}</div>
+      <div class="text">${inlineMarkdown(esc(entry.text))}</div>
+      <div class="meta">${esc(message.at || "")}${message.provider ? ` · ${esc(message.provider)}` : ""}</div>
+    </div>`;
+}
+
 function renderAgentStrip() {
   const strip = $("#agentStrip");
   const rowsEl = $("#agentRows");
   const rows = subagentRows();
   if (!rows.length) {
     strip.hidden = true;
+    rowsEl.hidden = true;
     rowsEl.innerHTML = "";
     if (state.agentView) state.agentView = null;
     return;
   }
   if (state.agentView && !rows.some((row) => row.id === state.agentView)) state.agentView = null;
   strip.hidden = false;
+  const open = !!state.agentGroupOpen;
+  strip.classList.toggle("open", open);
+  strip.classList.toggle("collapsed", !open);
+  $("#agentGroupToggle").setAttribute("aria-expanded", String(open));
+  $("#agentGroupCaret").textContent = open ? "▾" : "▸";
   const running = rows.filter((row) => row.status === "running").length;
-  $("#agentStripMeta").textContent = `${rows.length} agents${running ? ` · ${running} running` : ""} · 点击单独查看`;
-  rowsEl.innerHTML = rows.map((row) => `
-    <button class="agent-row${state.agentView === row.id ? " active" : ""}" type="button"
-      data-agent-id="${esc(row.id)}" data-status="${esc(row.status || "done")}"
-      title="${esc(row.current || row.name || row.id)}">
-      <span class="agent-dot"></span>
-      <span class="agent-line">
-        <span class="agent-name">${esc(row.name || row.id)}</span>
-        <span class="agent-preview">${esc(row.current || "暂无输出")}</span>
-        <span class="agent-count">${Number(row.message_count || 0)}</span>
-      </span>
-      <span class="agent-status">${esc(agentStatusLabel(row.status))}</span>
-      <span class="agent-caret">›</span>
-    </button>`).join("");
-  $$("[data-agent-id]").forEach((el) => {
+  const errors = rows.filter((row) => row.status === "error").length;
+  const statusText = running ? `${running} running` : errors ? `${errors} error` : "all done";
+  const active = rows.find((row) => row.status === "running") || rows[0];
+  const latest = String(active.current || "暂无输出").replace(/\s+/g, " ");
+  $("#agentGroupLatest").textContent = `${active.name || active.id} · ${latest}`;
+  $("#agentGroupMeta").textContent = `${rows.length} agents · ${statusText} · ${open ? "点击收起" : "点击展开全部文本"}`;
+  $("#agentGroupLatest").title = latest;
+  rowsEl.hidden = !open;
+  if (!open) {
+    rowsEl.innerHTML = "";
+    return;
+  }
+  rowsEl.innerHTML = rows.map((row) => {
+    const msgs = agentMessages(row);
+    const body = msgs.length
+      ? msgs.map((entry) => agentMessageHtml(row, entry)).join("")
+      : `<div class="agent-empty">${row.status === "running" ? "正在运行，暂无文本输出…" : "暂无文本输出。"}</div>`;
+    return `
+      <article class="agent-group-item" data-status="${esc(row.status || "done")}" data-agent-id="${esc(row.id)}">
+        <div class="agent-item-head">
+          <span class="agent-item-name">${esc(row.name || row.id)}</span>
+          <span class="agent-item-status">${esc(agentStatusLabel(row.status))}</span>
+          <span class="agent-item-count">${msgs.length} 条文本${row.run_count ? ` · ${row.run_count} runs` : ""}</span>
+          <button class="agent-item-open" type="button" data-agent-open="${esc(row.id)}">单独查看</button>
+        </div>
+        <div class="agent-group-msgs">${body}</div>
+      </article>`;
+  }).join("");
+  $$("[data-agent-open]").forEach((el) => {
     el.addEventListener("click", () => {
-      state.agentView = el.dataset.agentId;
+      state.agentGroupOpen = false;
+      state.agentView = el.dataset.agentOpen;
       renderChat();
     });
   });
@@ -931,16 +1220,15 @@ function renderAgentView() {
   }
   panel.classList.add("viewing-agent");
   view.hidden = false;
+  const msgs = agentMessages(agent);
+  const runIndexes = Array.isArray(agent.run_indexes) ? agent.run_indexes : [];
+  const runs = runIndexes.map((index) => (state.project?.agent_runs || [])[index]).filter(Boolean);
   $("#agentViewName").textContent = agent.name || agent.id;
   $("#agentViewStatus").textContent = [
     agentStatusLabel(agent.status),
-    `${Number(agent.message_count || 0)} msgs`,
-    `${Number(agent.run_count || 0)} runs`,
+    `${msgs.length} 条文本`,
+    `${runs.length} runs`,
   ].join(" · ");
-  const runIndexes = Array.isArray(agent.run_indexes) ? agent.run_indexes : [];
-  const messageIndexes = Array.isArray(agent.message_indexes) ? agent.message_indexes : [];
-  const runs = runIndexes.map((index) => (state.project?.agent_runs || [])[index]).filter(Boolean);
-  const messages = messageIndexes.map((index) => (state.project?.messages || [])[index]).filter(Boolean);
   const runsHtml = runs.map((run) => `
     <div class="agent-run" data-status="${esc(run.status || "ok")}">
       <div class="agent-run-top">
@@ -952,14 +1240,15 @@ function renderAgentView() {
       </div>
       ${run.error ? `<p class="agent-run-error">${esc(run.error)}</p>` : ""}
     </div>`).join("");
-  const messagesHtml = messages.map((message) => `
+  const messagesHtml = msgs.map((entry) => `
     <div class="agent-msg">
-      <div class="who">${esc(agent.name || agent.id)}${message.provider ? ` · ${esc(message.provider)}` : ""}</div>
-      <div class="bubble">${inlineMarkdown(esc(message.content))}</div>
-      <div class="meta">${esc(message.at || "")}${message.provider ? ` · ${esc(message.provider)}` : ""}</div>
+      <div class="who">${esc(agent.name || agent.id)}${entry.message.provider ? ` · ${esc(entry.message.provider)}` : ""}</div>
+      <div class="bubble">${inlineMarkdown(esc(entry.text))}</div>
+      <div class="meta">${esc(entry.message.at || "")}${entry.message.provider ? ` · ${esc(entry.message.provider)}` : ""}</div>
     </div>`).join("");
   const log = $("#agentViewLog");
-  log.innerHTML = runsHtml + messagesHtml || `<div class="agent-empty">该子代理还没有消息。</div>`;
+  log.innerHTML = runsHtml + messagesHtml
+    || `<div class="agent-empty">${agent.status === "running" ? "正在运行，暂无文本输出…" : "该子代理还没有文本输出。"}</div>`;
   log.scrollTop = log.scrollHeight;
 }
 
@@ -981,7 +1270,7 @@ function renderChat() {
   $("#agentView").hidden = true;
   const mainMessages = (p.messages || []).filter(isMainConversation);
   if (!mainMessages.length) {
-    log.innerHTML = `<div class="empty"><div class="empty-mark">＋</div><p>主对话还没有消息</p><small>子代理输出在下方折叠；点击可单独查看</small></div>`;
+    log.innerHTML = `<div class="empty"><div class="empty-mark">＋</div><p>主对话还没有消息</p><small>子代理默认折叠在上方一条；展开可看全部文本</small></div>`;
     return;
   }
   log.innerHTML = mainMessages.map((m) => {
@@ -1170,6 +1459,7 @@ function renderAll() {
   renderArtifacts();
   renderRuntime();
   renderNotice();
+  renderMcuActions();
 }
 
 async function selectProject(id, { clearNotices = true } = {}) {
@@ -1181,9 +1471,15 @@ async function selectProject(id, { clearNotices = true } = {}) {
     state.artifactId = null;
     state.gateNotice = null;
     state.agentView = null;
+    state.agentGroupOpen = false;
+    state.mcuBusy = false;
+    state.mcuError = "";
+    state.mcuSelection = null;
+    state.pendingEdaRegen = false;
+    $("#mcuModal").hidden = true;
     // A real project switch (or re-detect) re-arms dismissed notices; a plain
     // page reload keeps the "closed for this session" decision.
-    if (clearNotices) clearDismissals(["gate:", "eda:", "mcu:"]);
+    if (clearNotices) clearDismissals(["gate:", "eda:", "mcu:", "mcu-result:"]);
     renderAll();
     if (project.running) startPolling();
     else stopPolling();
@@ -1349,8 +1645,34 @@ function startPolling() {
         await refreshEdaStatus(true);
         renderTop();
         if (wasRunning) {
-          toast(state.pendingEdaRegen ? "主控确认后的 EDA 重建完成" : "方案生成完成", "ok");
-          state.pendingEdaRegen = false;
+          const mcuResult = p.mcu_choice_result;
+          if (state.pendingEdaRegen) {
+            if (mcuResult && mcuResult.ok === false) {
+              toast("主控确认后 EDA 重建失败", "danger", {
+                summary: `主控确认后 EDA 重建失败：${String(mcuResult.error || "未知错误").slice(0, 110)}`,
+                detail: [
+                  `主控：${mcuResult.choice?.mpn || mcuResult.choice?.lcsc || "—"}`,
+                  `错误：${mcuResult.error || "未知错误"}`,
+                  "可以查看 eda_error.json，或换一个候选/上传符号后重试。",
+                ].join("\n"),
+              });
+            } else if (p.pending_mcu) {
+              toast("主控已提交，但 EDA 仍未精确命中；pending 保留", "warning", {
+                summary: `主控已提交但未落位：${p.pending_mcu.requested?.mpn || "pending 保留"}`,
+                detail: JSON.stringify(p.pending_mcu, null, 2),
+              });
+            } else {
+              toast("主控确认后的 EDA 重建完成", "ok", {
+                summary: "主控确认后的 EDA 重建完成",
+                detail: mcuResult?.choice
+                  ? `主控：${mcuResult.choice.mpn || mcuResult.choice.lcsc} · 已重新生成 EDA 原理图。`
+                  : "已重新生成 EDA 原理图。",
+              });
+            }
+            state.pendingEdaRegen = false;
+          } else {
+            toast("方案生成完成", "ok");
+          }
         }
       }
     } catch {
@@ -1390,17 +1712,63 @@ function storageLabel(settings) {
   return settings.storage || "本地";
 }
 
+function updateSettingsCurrent() {
+  const provider = $("#providerSelect").value || "demo";
+  const model = $("#modelName").value.trim() || "（未填写）";
+  const effort = effortLabel($("#reasoningSelect").value);
+  const hasKey = !!state.settings?.has_key || !!$("#apiKey").value.trim();
+  $("#settingsCurrent").innerHTML = `当前草稿：<b>${esc(provider)}</b> / <b>${esc(model)}</b> · 思考深度 <b>${esc(effort)}</b>${hasKey ? "" : " · 未配置 Key"}`;
+}
+
 function openSettings() {
   const s = state.settings || {};
   $("#providerSelect").value = s.provider || "demo";
   $("#baseUrl").value = s.base_url || "https://api.deepseek.com";
   $("#modelName").value = s.model || "deepseek-chat";
+  $("#reasoningSelect").value = String(s.reasoning_effort || "max").toLowerCase();
   $("#apiKey").value = "";
   $("#apiKey").placeholder = s.has_key ? "已配置；留空表示不修改" : "输入你的模型 API Key";
+  $("#modelOptions").innerHTML = "";
+  $("#modelListStatus").className = "hint model-list-status";
+  $("#modelListStatus").textContent = "可手填 Model；点“读取模型列表”尝试从 provider 的 /models 读取。";
+  updateSettingsCurrent();
   const persistence = s.persisted ? "已持久化，重启/升级不清除" : "尚未持久化";
   const error = s.credential_error ? `；解密失败：${s.credential_error}` : "";
-  $("#storageHint").textContent = `Key 存储：${storageLabel(s)}；${persistence}${error}。不写入项目或 Git。`;
+  $("#storageHint").textContent = `Key 存储：${storageLabel(s)}；${persistence}${error}。不写入项目或 Git，也不写入日志。`;
   $("#settingsModal").hidden = false;
+}
+
+async function loadModels() {
+  const button = $("#loadModelsBtn");
+  const status = $("#modelListStatus");
+  const provider = $("#providerSelect").value || "demo";
+  const baseUrl = $("#baseUrl").value.trim();
+  button.disabled = true;
+  button.textContent = "读取中…";
+  status.className = "hint model-list-status";
+  status.textContent = "正在读取 provider 模型列表…";
+  try {
+    const query = new URLSearchParams({ refresh: "1", provider, base_url: baseUrl });
+    const res = await api(`/api/models?${query.toString()}`);
+    const models = Array.isArray(res.models) ? res.models : [];
+    $("#modelOptions").innerHTML = models.map((item) => `<option value="${esc(item.id)}">${esc(item.label || item.id)}</option>`).join("");
+    if (models.length && res.ok) {
+      status.className = "hint model-list-status ok";
+      status.textContent = `已读取 ${models.length} 个模型（${res.source || "provider"}）。可选择，也可继续手填。`;
+    } else if (models.length) {
+      status.className = "hint model-list-status error";
+      status.textContent = `/models 读取失败（${res.error || "unknown"}）；已显示内置候选，仍可手填 Model。`;
+    } else {
+      status.className = "hint model-list-status error";
+      status.textContent = `未读取到模型列表（${res.error || "unknown"}）；仍可手填 Model。`;
+    }
+  } catch (err) {
+    status.className = "hint model-list-status error";
+    status.textContent = `模型列表读取失败：${err.message}；仍可手填 Model。`;
+  } finally {
+    button.disabled = false;
+    button.textContent = "读取模型列表";
+  }
 }
 
 async function probeEda() {
@@ -1423,6 +1791,7 @@ async function saveSettings(clear = false) {
     provider: $("#providerSelect").value,
     base_url: $("#baseUrl").value.trim(),
     model: $("#modelName").value.trim(),
+    reasoning_effort: $("#reasoningSelect").value,
     api_key: $("#apiKey").value.trim(),
     clear_key: clear,
   };
@@ -1434,9 +1803,21 @@ async function saveSettings(clear = false) {
     }
     $("#settingsModal").hidden = true;
     renderAll();
-    toast(clear ? "Key 已清空" : "模型设置已加密保存", "ok");
+    const effort = effortLabel(state.settings?.reasoning_effort);
+    toast(clear ? "Key 已清空" : "模型设置已加密保存", "ok", {
+      summary: clear ? "Key 已清空" : `模型设置已保存：${state.settings?.model || "—"} · 思考 ${effort}`,
+      detail: [
+        `Provider：${state.settings?.provider || "—"}`,
+        `Model：${state.settings?.model || "—"}`,
+        `思考深度：${effort}`,
+        clear ? "API Key 已清空。" : "API Key 未写入项目或日志。",
+      ].join("\n"),
+    });
   } catch (err) {
-    toast(`保存失败：${err.message}`, "danger");
+    const detail = err.data && typeof err.data === "object"
+      ? JSON.stringify(err.data, null, 2)
+      : String(err.message || err);
+    toast(`保存失败：${err.message}`, "danger", { summary: `模型设置保存失败：${err.message}`, detail });
   }
 }
 
@@ -1451,10 +1832,37 @@ function bind() {
   $("#edaChip").addEventListener("click", probeEda);
   $("#railToggle").addEventListener("click", toggleRail);
   $("#noticeClear").addEventListener("click", dismissAllNotices);
+  $("#noticeDetailClose").addEventListener("click", () => {
+    state.noticeDetailKey = null;
+    renderNoticeDetail();
+  });
+  $("#agentGroupToggle").addEventListener("click", () => {
+    state.agentGroupOpen = !state.agentGroupOpen;
+    renderAgentStrip();
+  });
   $("#agentBack").addEventListener("click", () => {
     state.agentView = null;
     renderChat();
   });
+  $("#mcuFixedUse").addEventListener("click", () => {
+    if (!$("#mcuModal").hidden) {
+      confirmMcuSelection();
+      return;
+    }
+    const candidates = pendingMcu()?.candidates || [];
+    if (candidates.length) submitMcuCandidate(0);
+    else openMcuModal(null, { mode: "upload" });
+  });
+  $("#mcuFixedUpload").addEventListener("click", () => openMcuModal(null, { mode: "upload" }));
+  $("#mcuFixedChange").addEventListener("click", () => {
+    $("#mcuModal").hidden = true;
+    const current = pendingMcu()?.requested?.mpn || state.mcuSelection?.choice?.mpn || "当前主控";
+    $("#messageInput").value = `换个主控：${current} 不合适，改为 `;
+    $("#messageInput").focus();
+    renderMcuActions();
+  });
+  $("#loadModelsBtn").addEventListener("click", loadModels);
+  $("#reasoningSelect").addEventListener("change", updateSettingsCurrent);
   $("#permissionBtn").addEventListener("click", (e) => {
     e.stopPropagation();
     const pop = $("#permissionPopover");
@@ -1476,8 +1884,16 @@ function bind() {
     sendMessage($("#messageInput").value);
   });
   $$("#quickChips button").forEach((el) => el.addEventListener("click", () => sendMessage(el.dataset.say)));
-  $$("[data-close]").forEach((el) => el.addEventListener("click", () => { $(`#${el.dataset.close}`).hidden = true; }));
-  $$(".modal-backdrop").forEach((el) => el.addEventListener("click", (e) => { if (e.target === el) el.hidden = true; }));
+  $$("[data-close]").forEach((el) => el.addEventListener("click", () => {
+    $(`#${el.dataset.close}`).hidden = true;
+    renderMcuActions();
+  }));
+  $$(".modal-backdrop").forEach((el) => el.addEventListener("click", (e) => {
+    if (e.target === el) {
+      el.hidden = true;
+      renderMcuActions();
+    }
+  }));
   $$(".sample").forEach((el) => el.addEventListener("click", () => {
     if (el.dataset.sample === "stm32") {
       $("#newName").value = "STM32 最小系统板";
@@ -1495,9 +1911,21 @@ function bind() {
       $("#baseUrl").value = "https://api.openai.com/v1";
       $("#modelName").value = "gpt-4o-mini";
     }
+    $("#modelOptions").innerHTML = "";
+    $("#modelListStatus").className = "hint model-list-status";
+    $("#modelListStatus").textContent = "可手填 Model；点“读取模型列表”尝试从 provider 的 /models 读取。";
+    updateSettingsCurrent();
+  });
+  ["modelName", "baseUrl", "apiKey"].forEach((id) => {
+    $("#" + id).addEventListener("input", updateSettingsCurrent);
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") $$(".modal-backdrop").forEach((el) => { el.hidden = true; });
+    if (e.key === "Escape") {
+      $$(".modal-backdrop").forEach((el) => { el.hidden = true; });
+      state.noticeDetailKey = null;
+      renderNoticeDetail();
+      renderMcuActions();
+    }
   });
 }
 

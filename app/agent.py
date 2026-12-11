@@ -12,12 +12,17 @@ def _system_plan() -> str:
         "不设主控白名单：任何主控都可以，但必须给出型号、厂商、封装、引脚数、供电和 datasheet 依据；"
         "没有依据的字段写 null 或 needs_evidence，不要编造 LCSC/封装/引脚。"
         "必须尊重用户明确指定的主控。用户说 AT89C51 就必须围绕 AT89C51 规划；"
-        "8051 需要 5V、晶振、复位、EA、编程/下载接口；RTC、显示、按键方案由你根据需求、成本和可用性选择，"
-        "不要默认某个固定型号，也不要把示例当成硬性要求。"
-        "器件和网络要形成完整设计：每个 net 至少连接两个 pin；每个 component 至少出现在一个 net 中；"
-        "必须包含至少 3 个测试点（TP 开头），覆盖电源、GND、复位/使能。"
+        "8051 需要 5V、晶振、复位、EA、编程/下载接口。"
+        "**外设必须来自用户需求或 datasheet 证据：没有需求证据就空列表/待确认，不默认 RTC、屏幕/显示、按键、蜂鸣器、LED。**"
+        "只有用户明确提到某外设，或需求功能必须依赖它时，才加入 io/components；"
+        "不要因为示例、模板或“常用开发板”就补屏幕/蜂鸣器/按键。"
+        "如果信息不足生成完整 netlist，输出 needs_model_plan:true，并把 components/nets 设为空数组；"
+        "不要编造外设或引脚来凑一个计划。"
+        "器件和网络要形成完整设计：每个 pin 最多属于一个 net；每个 net 至少连接两个 pin；"
+        "每个 component 至少出现在一个 net 中；必须包含至少 3 个测试点（TP 开头），覆盖电源、GND、复位/使能。"
         "datasheet_url 优先给可直接下载的 PDF；不确定就给 null 并写 needs_evidence。"
         "JSON schema: {"
+        "needs_model_plan:boolean,"
         "mcu:{part,manufacturer,package,pin_count,supply,datasheet_url,reason},"
         "io:[{device,interface,voltage,pins:[string],notes}],"
         "power:{input,rails:[{name,source,load,budget}]},"
@@ -128,10 +133,23 @@ def apply_plan(spec: dict[str, Any], data: dict[str, Any]) -> tuple[dict[str, An
     components = _clean_components(data.get("components"))
     refs = {c["ref"] for c in components}
     nets = _clean_nets(data.get("nets"), refs)
-    if components:
+    wants_plan = bool(data.get("needs_model_plan"))
+    if components and nets and not wants_plan:
         spec["design"] = {"components": components, "nets": nets}
+        spec["plan_status"] = "READY"
+        spec["plan_source"] = "model"
         accepted.append(f"components={len(components)}")
         accepted.append(f"nets={len(nets)}")
+    else:
+        # No evidence-backed plan: keep an existing confirmed plan, but never
+        # fill the gap with a default screen / RTC / keys / buzzer / LED.
+        existing = spec.get("design") or {}
+        if not (existing.get("components") and existing.get("nets")):
+            spec["design"] = {"components": [], "nets": []}
+        spec["plan_status"] = "NEEDS_MODEL_PLAN"
+        accepted.append("needs_model_plan")
+        if components and not nets:
+            accepted.append("components_without_nets_rejected")
 
     io = data.get("io")
     if isinstance(io, list) and io:

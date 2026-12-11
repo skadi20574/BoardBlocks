@@ -289,6 +289,8 @@ class SettingsIn(BaseModel):
     provider: str = "demo"
     base_url: str = "https://api.deepseek.com"
     model: str = "deepseek-chat"
+    reasoning_effort: str | None = None
+    thinking: bool | None = None
     api_key: str = ""
     clear_key: bool = False
 
@@ -309,6 +311,31 @@ async def index() -> FileResponse:
     return FileResponse(STATIC / "index.html")
 
 
+def _runtime_view(project: dict[str, Any]) -> dict[str, Any]:
+    """Provider settings are live, so overlay them on the runtime HUD.
+
+    ``app/runtime.py`` is kept free of persistence concerns; the current model
+    and thinking depth always come from the same provider config that is used
+    for the next request.
+    """
+    view = runtime.build(project)
+    cfg = providers.public_config()
+    model = view.setdefault("model", {})
+    demo = bool(cfg.get("provider") == "demo" or not cfg.get("has_key"))
+    model.update(
+        {
+            "provider": cfg.get("provider") or "demo",
+            "model": cfg.get("model") or "",
+            "display": "Demo Agent" if demo else (cfg.get("model") or "Model"),
+            "effort": cfg.get("effort_label") or "Max",
+            "reasoning_effort": cfg.get("reasoning_effort") or "max",
+            "thinking": bool(cfg.get("thinking")),
+            "demo": demo,
+        }
+    )
+    return view
+
+
 def _with_runtime(project: dict[str, Any]) -> dict[str, Any]:
     messages = [
         {**message, "agent": _agent_for_message(message)}
@@ -318,7 +345,7 @@ def _with_runtime(project: dict[str, Any]) -> dict[str, Any]:
     return {
         **project,
         "messages": messages,
-        "runtime": runtime.build(project),
+        "runtime": _runtime_view(project),
         "gates": _gates(project),
         "required_artifacts": REQUIRED_ARTIFACTS,
         "subagents": _subagents_view(project, messages),
@@ -361,6 +388,7 @@ def _record_agent_run(project: dict[str, Any], stage: str, data: Any, meta: dict
             "status": "error" if meta.get("error") else "ok",
             "provider": meta.get("label", ""),
             "model": meta.get("model", ""),
+            "reasoning_effort": meta.get("reasoning_effort", ""),
             "tokens": meta.get("tokens"),
             "tok_per_s": meta.get("tok_per_s"),
             "cache_hit": meta.get("cache_hit"),
@@ -507,10 +535,15 @@ def _subagents_view(project: dict[str, Any], messages: list[dict[str, Any]]) -> 
 
 
 def _pending_mcu_view(project: dict[str, Any]) -> dict[str, Any] | None:
-    """Read the real pending MCU payload; never invent candidates."""
-    direct = project.get("pending_mcu")
-    if isinstance(direct, dict) and direct:
-        return direct
+    """Read the real pending MCU payload; never invent candidates.
+
+    An explicit ``pending_mcu`` key (object or null) is authoritative. This is
+    how an in-flight MCU regeneration hides the stale pending artifact until the
+    rebuild has produced a new manifest.
+    """
+    if "pending_mcu" in project:
+        direct = project.get("pending_mcu")
+        return direct if isinstance(direct, dict) and direct else None
     for artifacts in (project.get("artifacts") or {}).values():
         for artifact in artifacts or []:
             if not isinstance(artifact, dict):
@@ -574,6 +607,18 @@ async def get_settings() -> dict[str, Any]:
 @app.post("/api/settings")
 async def set_settings(data: SettingsIn) -> dict[str, Any]:
     return providers.update_config(data.model_dump())
+
+
+@app.get("/api/models")
+async def model_list(refresh: bool = False, provider: str | None = None, base_url: str | None = None) -> dict[str, Any]:
+    """List selectable model ids for the settings dialog.
+
+    The provider API key stays server-side; the response only contains model
+    ids/labels, a source marker and a non-fatal error string. A failure never
+    prevents the user from saving a manually typed model id.
+    """
+    _ = refresh  # cache-free by design: the dialog asks on demand
+    return await providers.list_models(provider=provider, base_url=base_url)
 
 
 @app.get("/api/projects")
@@ -779,12 +824,20 @@ async def _regenerate_eda(project_id: str, choice: dict[str, Any], previous_stat
             "ok": ok,
             "choice": choice,
             "pending_mcu": pending_now,
+            "error": "" if ok else str(result.get("error") or "EDA 重建未成功，请查看 eda_error.json"),
             "at": now_iso(),
         }
         save_project(live)
     except Exception as exc:  # noqa: BLE001
         live = get_project(project_id)
         if live:
+            # The in-flight marker was an explicit null. Drop it before reading
+            # the artifact fallback so a failed rebuild restores the pending
+            # card and the user can choose another candidate.
+            live.pop("pending_mcu", None)
+            pending_now = _pending_mcu_view(live)
+            if pending_now:
+                live["pending_mcu"] = pending_now
             live.setdefault("messages", []).append(
                 {
                     "role": "assistant",
@@ -795,7 +848,13 @@ async def _regenerate_eda(project_id: str, choice: dict[str, Any], previous_stat
                     "status": "error",
                 }
             )
-            live["mcu_choice_result"] = {"ok": False, "choice": choice, "error": str(exc), "at": now_iso()}
+            live["mcu_choice_result"] = {
+                "ok": False,
+                "choice": choice,
+                "pending_mcu": pending_now,
+                "error": f"{type(exc).__name__}: {exc}",
+                "at": now_iso(),
+            }
             save_project(live)
     finally:
         live = get_project(project_id)
@@ -846,6 +905,12 @@ async def select_mcu(project_id: str, data: McuChoiceIn) -> dict[str, Any]:
         }
     )
     if data.regenerate:
+        # The in-flight rebuild invalidates the old pending snapshot. Keep the
+        # explicit null authoritative so the UI removes the pending card as
+        # soon as confirmation is accepted; _regenerate_eda will re-publish a
+        # new pending payload only if the rebuilt manifest still requires it.
+        project["pending_mcu"] = None
+        project["mcu_choice_result"] = None
         project["status"] = "running"
         project["running"] = True
         project["active_agent"] = {
