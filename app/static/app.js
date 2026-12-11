@@ -67,6 +67,12 @@ function currentArtifact() {
 }
 
 function renderTop() {
+  const p = state.project;
+  const modeBanner = $("#edaModeBanner");
+  if (modeBanner) {
+    const offline = p?.eda_mode === "offline";
+    modeBanner.classList.toggle("hidden", !offline);
+  }
   const eda = state.health?.eda;
   const edaChip = $("#edaChip");
   if (eda?.found) {
@@ -87,7 +93,6 @@ function renderTop() {
   modelChip.innerHTML = `<i class="dot"></i> ${hasKey && provider !== "demo" ? esc(provider.toUpperCase()) : "DEMO"}`;
   modelChip.title = s.model ? `${s.model}${hasKey ? "" : "（未配置 Key）"}` : "";
 
-  const p = state.project;
   const runChip = $("#runChip");
   if (!p) {
     runChip.className = "chip";

@@ -739,6 +739,20 @@ body::before {
 ::-webkit-scrollbar-thumb { background: #1b292d; border-radius: 0; }
 ::-webkit-scrollbar-thumb:hover { background: #2b3d42; }
 
+.eda-mode-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 18px;
+  background: #3a2418;
+  border-bottom: 1px solid #8a5528;
+  color: #f3c48b;
+  font-size: 12px;
+  letter-spacing: .02em;
+}
+.eda-mode-banner strong { color: #ffd39b; white-space: nowrap; }
+.eda-mode-banner.hidden { display: none; }
+
 @media (max-width: 1100px) {
   .content-grid { grid-template-columns: 1fr; overflow: auto; }
   .chat-panel { min-height: 380px; }

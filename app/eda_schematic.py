@@ -186,6 +186,7 @@ def _build_manifest(
             "exe": pro.get("exe"),
             "connected": pro.get("connected"),
             "bridge_version": pro.get("bridge_version"),
+            "environment": value.get("environment"),
         },
         "project_path": str(project),
         "schematic_uuid": value.get("schematicUuid"),
@@ -372,6 +373,7 @@ def build(project_id: str, spec: dict[str, Any]) -> dict[str, Any]:
         "erc3": cleaned[2].get("erc") if len(cleaned) > 2 else None,
         "validation": value.get("validation") or {},
         "manifest": manifest,
+        "environment": value.get("environment"),
         "eda": pro,
         "log": value.get("log") or [],
     }

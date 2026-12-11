@@ -220,16 +220,26 @@ function packageScore(c, row) {
 // 4. Library search and match scoring
 // ---------------------------------------------------------------------------
 const searchCache = new Map();
-async function searchDevices(query, sysUuid) {
-  const key = String(query || '').trim();
+async function searchDevices(query, sysUuid, pages = 1, pageSize = 10) {
+  const key = String(query || '').trim() + '|' + pages + '|' + pageSize;
   if (!key) return [];
   if (searchCache.has(key)) return searchCache.get(key);
-  let rows = [];
-  try { rows = await eda.lib_Device.search(key, sysUuid, undefined, undefined, 10, 1); }
-  catch (e) { note('search failed: ' + key + ' :: ' + e); rows = []; }
-  if (!Array.isArray(rows)) rows = [];
-  searchCache.set(key, rows);
-  return rows;
+  const out = [];
+  const seen = new Set();
+  for (let page = 1; page <= pages; page++) {
+    let rows = [];
+    try { rows = await eda.lib_Device.search(String(query || '').trim(), sysUuid, undefined, undefined, pageSize, page); }
+    catch (e) { note('search failed: ' + query + ' page=' + page + ' :: ' + e); rows = []; }
+    if (!Array.isArray(rows) || !rows.length) break;
+    for (const row of rows) {
+      const k = String(row.uuid || row.name) + '|' + String(row.supplierId || '');
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(row);
+    }
+  }
+  searchCache.set(key, out);
+  return out;
 }
 async function propertySearch(name, sysUuid) {
   const key = 'prop:' + name;
@@ -288,6 +298,12 @@ function queriesFor(c, kind) {
   add(mpn);
   // the part number without voltage / tolerance suffixes
   for (const part of mpn.split(/[\/,;()（），]/)) add(part);
+  const base = mpn.split(/[-,\/]/)[0];
+  if (base && base !== mpn) add(base);
+  const stem = mpn.replace(/[A-Za-z]$/, '');
+  if (stem && stem !== mpn) add(stem);
+  add(c.category);
+  for (const d of (mpn.match(/\d{3,}/g) || [])) add(d);
   const valueTokens = mpn.match(/\d+(?:\.\d+)?\s*(?:uF|nF|pF|kHz|MHz|Hz|kΩ|k|Ω|V|A|W|mm)/gi) || [];
   for (const t of valueTokens) add(t.replace(/\s+/g, ''));
   const kindQueries = {
@@ -339,6 +355,11 @@ function scoreRow(c, kind, row) {
   else if (cNorm && rNorm === cNorm) { score += 125; matchKind = 'exact'; }
   else if (cNorm && (rNorm.startsWith(cNorm) || cNorm.startsWith(rNorm)) && Math.abs(rNorm.length - cNorm.length) <= 4) { score += 78; matchKind = 'exact-ish'; }
   else if (cNorm && rNorm.includes(cNorm)) { score += 55; matchKind = 'family'; }
+  else {
+    // MPN family/base match: AT89C51-24PU -> AT89C51RC-24PU
+    const cBase = norm(String(c.mpn || c.value || '').split(/[-,\/]/)[0]);
+    if (cBase.length >= 5 && rNorm.includes(cBase)) { score += 48; matchKind = 'family-base'; }
+  }
 
   const compatible = kindCompatible(kind, row);
   if (!compatible) return { score: -9999, reason: 'category mismatch' };
@@ -418,7 +439,10 @@ async function findMatch(c, sysUuid) {
     }
   }
   for (const q of queriesFor(c, kind)) {
-    for (const row of await searchDevices(q, sysUuid)) {
+    // MCU families can have many variants; the exact PDIP part is often on
+    // page 2/3 of the online library. Search deeper only for strict IC kinds.
+    const deep = ['mcu', 'rtc', 'regulator'].includes(kind);
+    for (const row of await searchDevices(q, sysUuid, deep ? 3 : 1, deep ? 50 : 10)) {
       const key = String(row.uuid || row.name) + '|' + String(row.supplierId || '');
       if (seen.has(key)) continue; seen.add(key);
       candidates.push(row);
@@ -432,7 +456,8 @@ async function findMatch(c, sysUuid) {
   scored.sort((a, b) => b.score - a.score || String(a.row.name).localeCompare(String(b.row.name)));
   if (meta.dry) note('MATCH ' + c.ref + ' kind=' + kind + ' raw=' + candidates.length + ' accepted=' + scored.length + ' top=' + scored.slice(0, 4).map((s) => s.row.name + ':' + s.score).join(' | '));
   const best = scored[0];
-  if (!best || best.score < 40) {
+  const minScore = kind === 'testpoint' ? 30 : 40;
+  if (!best || best.score < minScore) {
     return {
       kind, match: null,
       reason: best ? 'best candidate rejected (score ' + best.score + ')' : ('no accepted candidate (' + scored.length + '/' + candidates.length + ' raw) for kind=' + kind),
@@ -1161,10 +1186,13 @@ for (const net of resolvedNets) {
   // Short local connection only when the whole net is two pins in one block;
   // everything else uses named net ports, which keeps long/cross-block routing
   // readable and avoids stacking wires on top of each other.
-  // Signal connectivity is expressed with real net labels. Direct local wires
-  // are deliberately not used: adjacent pins can otherwise produce collinear
-  // overlapping segments between different nets. Labels are the safer,
-  // readable representation and avoid the line-duplication failure mode.
+  // MCU-local two-pin nets (crystal, decoupling, reset) get a short direct
+  // wire when the collision planner can prove a clean path. Buses/interfaces
+  // fall through to named net labels.
+  if (net.pins.length === 2 && net.pins[0].page === net.pins[1].page && net.pins[0].block === net.pins[1].block) {
+    const ok = await tryDirectWire(net.pins[0], net.pins[1], name);
+    if (ok) continue;
+  }
   for (const p of net.pins) {
     const info = await portAt(p.pin, name, pinSide(p.component, p.pin), p.page);
     if (info) ports.push({ net: name, page: p.page, ref: p.ref, pin: p.pin.number });
@@ -1283,9 +1311,22 @@ const placementReport = placedSpecs.filter((c) => !c.failed).map((c) => ({
   matchKind: c.matchKind, score: c.score, qty: c.qty,
   bbox: c.bbox || null, pins: c.pins || [],
 }));
+let environment = null;
+try {
+  environment = {
+    web: !!eda.sys_Environment.isWeb(),
+    client: !!eda.sys_Environment.isClient(),
+    pro: !!eda.sys_Environment.isJLCEDAProEdition(),
+    online: !!eda.sys_Environment.isOnlineMode(),
+    halfOffline: !!eda.sys_Environment.isHalfOfflineMode(),
+    offline: !!eda.sys_Environment.isOfflineMode(),
+    version: eda.sys_Environment.getEditorCurrentVersion ? eda.sys_Environment.getEditorCurrentVersion() : '',
+  };
+} catch (e) { note('environment check failed: ' + e); }
 return {
   projectUuid: boardUuid,
   schematicUuid: schUuid,
+  environment,
   pages: pageResults.map((pr) => ({
     name: pr.name, pageUuid: pr.uuid, count: pr.components.length,
     ports: ports.filter((p) => p.page === pr.index).length,

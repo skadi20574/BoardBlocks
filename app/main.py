@@ -390,6 +390,26 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
                     )
                 )
                 artifacts["schematic"][0:0] = new_artifacts
+                env = eda_result.get("environment") or {}
+                eda_mode = (
+                    "offline" if env.get("offline") else
+                    "half-offline" if env.get("halfOffline") else
+                    "online" if env.get("online") else "unknown"
+                )
+                live["eda_mode"] = eda_mode
+                live["eda_environment"] = env
+                if eda_mode == "offline":
+                    live.setdefault("messages", []).append(
+                        {
+                            "role": "assistant",
+                            "content": (
+                                "嘉立创 EDA 当前处于**全离线模式**：在线器件库不可用，"
+                                "AT89C51RC-24PU / C613530 等在线器件搜不到。请切换到半离线或在线模式后重试。"
+                            ),
+                            "at": now_iso(),
+                            "provider": "eda-mode",
+                        }
+                    )
                 missing = eda_result.get("missing") or []
                 live.setdefault("messages", []).append(
                     {

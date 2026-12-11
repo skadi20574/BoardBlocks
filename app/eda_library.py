@@ -70,7 +70,7 @@ def _save_cache(data: dict[str, Any]) -> None:
     CACHE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def _query_js(mpn: str, lcsc: str) -> str:
+def _query_js(mpn: str, lcsc: str, deep: bool = False) -> str:
     return f"""
 await eda.dmt_Project.waitForReady({json.dumps(str(SCRATCH).replace(chr(92), '/'))}, 120000);
 let info=null;
@@ -86,9 +86,19 @@ const mpn={json.dumps(mpn)};
 if(lcsc && lcsc.startsWith('C')) {{
   rows=await eda.lib_Device.getByLcscIds(lcsc, sys, true);
 }} else {{
-  rows=await eda.lib_Device.search(mpn, sys, undefined, undefined, 8, 1);
+  const pages={3 if deep else 1};
+  const per={50 if deep else 8};
+  const seen=new Set();
+  for(let p=1;p<=pages;p++){{
+    const part=await eda.lib_Device.search(mpn, sys, undefined, undefined, per, p);
+    for(const r of (part||[])){{
+      const k=(r.uuid||r.name)+'|'+(r.supplierId||'');
+      if(seen.has(k)) continue;
+      seen.add(k); rows.push(r);
+    }}
+  }}
 }}
-return (rows||[]).slice(0,8).map(x=>({{
+return (rows||[]).slice(0,{160 if deep else 8}).map(x=>({{
   name:x.name||'', supplierId:x.supplierId||'', manufacturer:x.manufacturer||'',
   package:x.footprintName||'', description:x.description||'',
   datasheet:(x.otherProperty&&x.otherProperty['Datasheet'])||''
@@ -106,7 +116,7 @@ def _terms(mpn: str, lcsc: str) -> list[str]:
     if lcsc:
         return [lcsc]
     out: list[str] = []
-    for term in (mpn, _family(mpn)):
+    for term in (mpn, _family(mpn), (mpn or "").split("-")[0]):
         text = (term or "").strip()
         if text and text not in out:
             out.append(text)
@@ -119,6 +129,7 @@ def _terms(mpn: str, lcsc: str) -> list[str]:
 def _normalize(rows: list[dict[str, Any]], mpn: str, lcsc: str, package: str = "") -> dict[str, Any]:
     target = (mpn or "").lower()
     family = _family(mpn)
+    base = (mpn or "").split("-")[0].lower()
     target_pkg = (package or "").upper().replace("PDIP", "DIP")
     numeric = re.search(r"\d{3,}", mpn or "")
     exact = []
@@ -139,9 +150,13 @@ def _normalize(rows: list[dict[str, Any]], mpn: str, lcsc: str, package: str = "
             seen.add(key)
             alternatives.append(row)
         elif (
-            target_pkg
-            and target_pkg.split("_")[0] in package.upper().replace("PDIP", "DIP")
-            and "89" in name.upper()
+            base
+            and len(base) >= 5
+            and base in name.lower()
+            and (
+                not target_pkg
+                or target_pkg.split("_")[0] in package.upper().replace("PDIP", "DIP")
+            )
         ):
             # Same package + 8051-family token; this catches AT89C51RC / STC89C51RC
             # without forcing a specific replacement model.
@@ -160,10 +175,17 @@ def _normalize(rows: list[dict[str, Any]], mpn: str, lcsc: str, package: str = "
             # e.g. LCD1602A -> LCM1602K-NSW-BBW / MODULE-TH_LCM1602K
             seen.add(key)
             alternatives.append(row)
-    if exact:
-        return {"status": "found", "match": exact[0], "alternatives": alternatives[:5]}
     if alternatives:
-        return {"status": "alternative", "match": None, "alternatives": alternatives[:5]}
+        def rank(row: dict[str, Any]) -> tuple[int, int, int]:
+            text = str(row.get("name") or "").lower()
+            pkg = str(row.get("package") or "").upper().replace("PDIP", "DIP")
+            same_pkg = bool(target_pkg and target_pkg.split("_")[0] in pkg)
+            return (0 if base and base in text else 1, 0 if same_pkg else 1, len(text))
+        alternatives.sort(key=rank)
+    if exact:
+        return {"status": "found", "match": exact[0], "alternatives": alternatives[:8]}
+    if alternatives:
+        return {"status": "alternative", "match": None, "alternatives": alternatives[:8]}
     return {"status": "missing", "match": None, "alternatives": []}
 
 
@@ -191,13 +213,17 @@ def check_parts(parts: list[dict[str, Any]]) -> dict[str, Any]:
             all_rows: list[dict[str, Any]] = []
             result: dict[str, Any] | None = None
             errors: list[str] = []
+            deep = any(
+                x in ((str(part.get("category") or "") + " " + mpn).lower())
+                for x in ("mcu", "主控", "单片机", "microcontroller")
+            )
             for term in _terms(mpn, lcsc):
-                key = f"{mpn}|{lcsc}|{term}"
+                key = f"{mpn}|{lcsc}|{term}|{int(deep)}"
                 cached = cache.get(key)
                 if cached and time.time() - cached.get("at", 0) < CACHE_TTL:
                     term_result = cached.get("result")
                 else:
-                    data = _invoke(sid, _query_js(term, lcsc))
+                    data = _invoke(sid, _query_js(term, lcsc, deep))
                     if not data.get("ok"):
                         errors.append((data.get("error") or {}).get("code", "QUERY_FAILED"))
                         continue
