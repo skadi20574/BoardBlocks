@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import os
 import re
@@ -16,10 +17,16 @@ EXE = Path(r"C:\Program Files\lceda-pro\lceda-pro.exe")
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "fixtures" / "eda_scratch"
 DESIGN_ROOT = ROOT / "data" / "eda_designs"
+PROJECTS_ROOT = ROOT / "data" / "projects"
+VERSION_FILE = ROOT / "VERSION"
 TEMPLATE = Path(__file__).resolve().parent / "eda_schematic.js"
 
 PRODUCT = "JLCEDA Pro"
 INVOKE_TIMEOUT_MS = 900_000
+
+# Categories that identify the main controller. Matching is by category / MPN
+# text only; there is no fixed ref or fixed part number anywhere in this file.
+MCU_HINTS = ("mcu", "主控", "单片机", "微控制器", "微处理器", "microcontroller", "processor", "soc")
 
 
 def _run(args: list[str], timeout: int | None = None) -> dict[str, Any]:
@@ -67,6 +74,138 @@ def _invoke(sid: str, code: str, timeout: int = INVOKE_TIMEOUT_MS) -> dict[str, 
 
 def _safe(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]+", "_", name or "page")
+
+
+def _version() -> str:
+    try:
+        return VERSION_FILE.read_text(encoding="utf-8", errors="replace").strip() or "V1.0"
+    except Exception:  # noqa: BLE001
+        return "V1.0"
+
+
+def _project_record(project_id: str) -> dict[str, Any]:
+    """Read the saved project so the title block is generated from real data."""
+    try:
+        return json.loads((PROJECTS_ROOT / f"{project_id}.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _looks_mcu(comp: dict[str, Any]) -> bool:
+    text = " ".join(
+        str(comp.get(k) or "") for k in ("category", "mpn", "value", "package", "reason")
+    ).lower()
+    return any(h in text for h in MCU_HINTS)
+
+
+def find_mcu_component(spec: dict[str, Any]) -> dict[str, Any] | None:
+    """Locate the main controller from design.components only (no fixed ref)."""
+    comps = ((spec.get("design") or {}).get("components") or [])
+    mcu = spec.get("mcu") or {}
+    wanted_ref = str(mcu.get("ref") or "").strip()
+    if wanted_ref:
+        for c in comps:
+            if str(c.get("ref") or "").strip() == wanted_ref:
+                return c
+    for c in comps:
+        if _looks_mcu(c):
+            return c
+    return None
+
+
+def _choice_from_spec(spec: dict[str, Any]) -> dict[str, Any] | None:
+    mcu = spec.get("mcu") or {}
+    for key in ("choice", "selection", "confirmed", "selected"):
+        val = mcu.get(key)
+        if isinstance(val, dict) and (val.get("mpn") or val.get("lcsc")):
+            return val
+        if isinstance(val, str) and val.strip():
+            return {"mpn": val.strip()}
+    design = spec.get("design") or {}
+    for key in ("mcu_choice", "mcu_selection"):
+        val = design.get(key)
+        if isinstance(val, dict) and (val.get("mpn") or val.get("lcsc")):
+            return val
+    comp = find_mcu_component(spec)
+    if comp and (comp.get("confirmed") or comp.get("confirmed_mpn")):
+        return {
+            "mpn": comp.get("confirmed_mpn") or comp.get("mpn"),
+            "lcsc": comp.get("lcsc"),
+            "package": comp.get("package"),
+            "source": comp.get("confirmed_source") or "user",
+        }
+    return None
+
+
+def apply_mcu_choice(spec: dict[str, Any], choice: dict[str, Any] | str | None) -> dict[str, Any]:
+    """Return a spec copy whose MCU component is replaced by the user's exact choice.
+
+    This is the backend half of the MCU confirmation loop: the UI sends one of the
+    candidates (or an uploaded part) and re-runs ``build``.  The generator never
+    calls this on its own, so an MCU is never auto-substituted.
+    """
+    out = copy.deepcopy(spec)
+    if not choice:
+        return out
+    if isinstance(choice, str):
+        choice = {"mpn": choice.strip()}
+    if not isinstance(choice, dict):
+        raise ValueError("choice must be an object or an MPN string")
+    mpn = str(choice.get("mpn") or choice.get("name") or "").strip()
+    lcsc = str(choice.get("lcsc") or choice.get("supplierId") or "").strip().upper()
+    if not mpn and not lcsc:
+        raise ValueError("choice requires mpn and/or lcsc")
+    comp = find_mcu_component(out)
+    if comp is None:
+        raise ValueError("spec.design.components has no MCU component to confirm")
+    if mpn:
+        comp["mpn"] = mpn
+    if lcsc:
+        comp["lcsc"] = lcsc
+    if choice.get("package"):
+        comp["package"] = str(choice["package"])
+    comp["confirmed"] = True
+    comp["confirmed_mpn"] = mpn or str(comp.get("mpn") or "")
+    comp["confirmed_source"] = str(choice.get("source") or "user_selection")
+    if choice.get("pins") or choice.get("pin_count"):
+        comp["pin_count"] = int(choice.get("pins") or choice.get("pin_count"))
+    out.setdefault("mcu", {})
+    out["mcu"]["selection"] = {
+        "mpn": mpn or str(comp.get("mpn") or ""),
+        "lcsc": lcsc,
+        "package": comp.get("package") or "",
+        "source": comp["confirmed_source"],
+    }
+    return out
+
+
+def mcu_choice_contract() -> dict[str, Any]:
+    """Data contract the UI can render/validate for the MCU confirmation loop."""
+    return {
+        "schema": "boardblocks/eda-mcu-choice/v1",
+        "select": {
+            "action": "select",
+            "mpn": "<exact MPN from candidates, e.g. AT89C51RC-24PU>",
+            "lcsc": "<optional LCSC id, e.g. C613530>",
+            "package": "<optional package, e.g. PDIP-40>",
+            "source": "system",
+        },
+        "upload": {
+            "action": "upload",
+            "mpn": "<manufacturer part number of the uploaded symbol>",
+            "lcsc": "<LCSC id if the part was added to the user library>",
+            "package": "<package name>",
+            "pins": "<pin count>",
+            "source": "user_upload",
+        },
+        "regenerate": {
+            "python": "app.eda_schematic.build(project_id, spec, choice)",
+            "also_accepts": "spec.mcu.selection = choice, then build(project_id, spec)",
+            "http_suggestion": "POST /api/projects/{project_id}/eda/regenerate with JSON {choice}",
+            "result": "same payload as build(); pending_mcu disappears only when the exact part is placed",
+        },
+        "rule": "MCU never auto-substitutes. Exact MPN/LCSC only, or an explicit user choice/upload.",
+    }
 
 
 def verify_professional() -> dict[str, Any]:
@@ -160,12 +299,62 @@ def _decode_svgs(svg: dict[str, Any], pages: list[dict[str, Any]]) -> dict[int, 
     return result
 
 
+def _pending_mcu(
+    spec: dict[str, Any],
+    missing_mcu: dict[str, Any] | None,
+    project_id: str,
+) -> dict[str, Any] | None:
+    if not missing_mcu:
+        return None
+    mcu = spec.get("mcu") or {}
+    comp = find_mcu_component(spec) or {}
+    candidates = []
+    for cand in missing_mcu.get("candidates") or []:
+        candidates.append(
+            {
+                "mpn": str(cand.get("mpn") or cand.get("name") or ""),
+                "lcsc": str(cand.get("lcsc") or cand.get("sid") or ""),
+                "package": str(cand.get("package") or cand.get("fp") or ""),
+                "pin_count": cand.get("pin_count") or cand.get("pins") or comp.get("pin_count") or mcu.get("pin_count") or 0,
+                "manufacturer": str(cand.get("manufacturer") or ""),
+                "description": str(cand.get("description") or ""),
+                "datasheet": str(cand.get("datasheet") or ""),
+                "match": str(cand.get("match") or ""),
+                "source": str(cand.get("source") or "lceda-pro system library"),
+            }
+        )
+    return {
+        "schema": "boardblocks/eda-pending-mcu/v1",
+        "status": "pending",
+        "ref": str(missing_mcu.get("ref") or comp.get("ref") or ""),
+        "requested": {
+            "mpn": str(missing_mcu.get("mpn") or comp.get("mpn") or mcu.get("part") or ""),
+            "lcsc": str(comp.get("lcsc") or ""),
+            "package": str(comp.get("package") or mcu.get("package") or ""),
+            "pin_count": int(comp.get("pin_count") or mcu.get("pin_count") or 0),
+        },
+        "reason": str(missing_mcu.get("reason") or "exact MPN not found in the JLCEDA Pro system library"),
+        "source": "lceda-pro system library / half-offline",
+        "candidates": candidates,
+        "actions": ["select_candidate", "upload_symbol", "change_mcu"],
+        "can_auto_place": False,
+        "rule": "MCU 不允许自动替换；必须精确 MPN/LCSC，或由用户确认候选/上传后重新生成。",
+        "choice": mcu_choice_contract(),
+        "regenerate": {
+            "python": "build(project_id, spec, choice=choice)",
+            "project_id": project_id,
+            "expected": "choice.mpn/lcsc must match a library part exactly; otherwise pending_mcu stays",
+        },
+    }
+
+
 def _build_manifest(
     pro: dict[str, Any],
     project: Path,
     value: dict[str, Any],
     pages: list[dict[str, Any]],
     erc: list[dict[str, Any]],
+    meta: dict[str, Any],
 ) -> dict[str, Any]:
     by_rule: dict[str, int] = {}
     by_type: dict[str, int] = {}
@@ -175,9 +364,13 @@ def _build_manifest(
         by_rule[rule] = by_rule.get(rule, 0) + 1
         by_type[typ] = by_type.get(typ, 0) + 1
     validation = value.get("validation") or {}
+    connectivity = value.get("connectivity") or {}
     return {
         "schema": "boardblocks/eda-schematic/v2",
         "generator": value.get("generator", "boardblocks/eda_schematic.js"),
+        "title": meta.get("title"),
+        "board_name": meta.get("board_name"),
+        "version": meta.get("version"),
         "eda": {
             "product": pro.get("product"),
             "version": pro.get("version"),
@@ -202,6 +395,9 @@ def _build_manifest(
             "labels": value.get("labels", value.get("ports")),
             "power_flags": value.get("powerFlags"),
             "wires": value.get("wires"),
+            "direct_nets": connectivity.get("directNets"),
+            "local_branches": connectivity.get("localBranches"),
+            "label_conflicts": len(connectivity.get("labelConflicts") or []),
             "wires_readback": validation.get("wiresReadback"),
             "segments_readback": validation.get("segmentsReadback"),
             "duplicate_segments": len(validation.get("duplicateSegments") or []),
@@ -216,6 +412,7 @@ def _build_manifest(
                 "power_flags": p.get("powerFlags"),
                 "wires": p.get("wires"),
                 "blocks": p.get("blocks"),
+                "title_block": p.get("title_block"),
                 "refs": [c.get("ref") for c in (p.get("components") or [])],
                 "erc_count": len(p.get("erc") or []),
             }
@@ -223,6 +420,7 @@ def _build_manifest(
         ],
         "components": value.get("placement") or [],
         "missing": value.get("missing") or [],
+        "pending_mcu": value.get("pendingMcu") or None,
         "unresolved_pins": value.get("unresolved") or [],
         "net_conflicts": value.get("netConflicts") or [],
         "failed_routes": value.get("failedRoutes") or [],
@@ -231,19 +429,39 @@ def _build_manifest(
             "component_overlaps": validation.get("componentOverlaps"),
             "clipped_components": validation.get("clippedComponents"),
             "duplicate_segments": validation.get("duplicateSegments"),
+            "label_conflicts": connectivity.get("labelConflicts") or [],
+            "pin_mismatch": validation.get("pinMismatch") or [],
         },
         "erc": {"total": len(erc), "by_type": by_type, "by_rule": by_rule},
         "note": (
             "Placement, block assignment and connectivity are derived only from "
             "spec.design.components / spec.design.nets plus the JLCEDA Pro system library. "
-            "No fixed ref / MPN / coordinate table is used; unmatched parts are reported as missing."
+            "No fixed ref / MPN / coordinate table is used; unmatched parts are reported as missing, "
+            "and an MCU is never auto-substituted."
         ),
     }
 
 
-def build(project_id: str, spec: dict[str, Any]) -> dict[str, Any]:
+def build(project_id: str, spec: dict[str, Any], choice: dict[str, Any] | str | None = None) -> dict[str, Any]:
+    """Generate the real JLCEDA Pro schematic for ``spec``.
+
+    ``choice`` is the MCU confirmation payload from the UI (see
+    :func:`mcu_choice_contract`).  A selection already stored in
+    ``spec.mcu.selection`` / ``spec.mcu.confirmed`` is honoured as well, so a UI
+    can either PATCH the project spec or pass ``choice`` explicitly.
+    """
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", project_id or ""):
         return {"ok": False, "error": "invalid project id"}
+
+    spec = copy.deepcopy(spec)
+    applied_choice: dict[str, Any] | None = None
+    explicit = choice or _choice_from_spec(spec)
+    if explicit:
+        try:
+            spec = apply_mcu_choice(spec, explicit)
+            applied_choice = (spec.get("mcu") or {}).get("selection")
+        except ValueError as exc:
+            return {"ok": False, "error": "INVALID_MCU_CHOICE", "detail": str(exc)}
 
     pro = verify_professional()
     if not pro.get("professional"):
@@ -264,19 +482,59 @@ def build(project_id: str, spec: dict[str, Any]) -> dict[str, Any]:
         shutil.rmtree(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(FIXTURE, dst)
-    project = dst / "blink.eprj3"
-    # The fixture carries the old demo name in its title block. Rename the
-    # copied project metadata before opening it; this is not a device/ref rule.
+    src_project = dst / "blink.eprj3"
+
+    record = _project_record(project_id)
+    mcu = spec.get("mcu") or {}
+    mcu_comp = find_mcu_component(spec) or {}
+    if mcu_comp and not mcu_comp.get("pin_count") and mcu.get("pin_count"):
+        mcu_comp["pin_count"] = int(mcu.get("pin_count"))
+    board = spec.get("board") or {}
+    board_name = str((record.get("board") or {}).get("name") or "").strip()
+    if not board_name:
+        if board.get("width") and board.get("height"):
+            board_name = f"MAIN {int(float(board.get('width')))}x{int(float(board.get('height')))}mm"
+        else:
+            board_name = "MAIN BOARD"
+    title = str(record.get("name") or "").strip() or f"{mcu_comp.get('mpn') or mcu.get('part') or 'BoardBlocks'} Board"
+    description = str(record.get("description") or spec.get("description") or "").strip()
+    version = _version()
+    meta = {
+        "project_id": project_id,
+        "name": title,
+        "title": title,
+        "board_name": board_name,
+        "description": description,
+        "version": version,
+        "mcu": {
+            "ref": mcu_comp.get("ref") or "",
+            "part": mcu_comp.get("mpn") or mcu.get("part") or "",
+            "pin_count": mcu_comp.get("pin_count") or mcu.get("pin_count") or 0,
+        },
+        "power": spec.get("power") or {},
+        "testpoints": spec.get("testpoints") or [],
+        "board": board,
+        "dry": bool(os.environ.get("BB_EDA_DRY")),
+    }
+
+    # The fixture carries the old demo name/schematic in its project metadata.
+    # Rewrite the copied project metadata before opening it (not a device rule).
+    # The fixture file is named blink.eprj3; the project title block takes the
+    # project name from the file stem, so give the copy a real project name.
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "_", title).strip("_") or project_id
+    project = dst / f"{stem}.eprj3"
     try:
+        if project != src_project:
+            src_project.rename(project)
         meta_doc = json.loads(project.read_text(encoding="utf-8"))
-        meta_doc["name"] = str(spec.get("mcu", {}).get("part") or project_id)
+        meta_doc["name"] = title
         for sch in (meta_doc.get("profile", {}).get("schematics", {}) or {}).values():
-            sch["name"] = "BoardBlocks"
+            sch["name"] = title
         for sheet in (meta_doc.get("profile", {}).get("sheets", {}) or {}).values():
             sheet["title"] = "P1"
         project.write_text(json.dumps(meta_doc, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
-        pass
+        project = src_project
     opened = _run(["open", "--path", str(project).replace("\\", "/"), "--headless", "true"], timeout=90)
     if not opened.get("ok"):
         return {"ok": False, "error": "EDA_OPEN_FAILED", "detail": opened.get("error"), "eda": pro}
@@ -285,15 +543,6 @@ def build(project_id: str, spec: dict[str, Any]) -> dict[str, Any]:
         js = TEMPLATE.read_text(encoding="utf-8")
         js = js.replace("__PROJECT__", json.dumps(str(project).replace("\\", "/")))
         js = js.replace("__DESIGN__", json.dumps(spec.get("design", {}), ensure_ascii=False))
-        meta = {
-            "project_id": project_id,
-            "name": str(spec.get("mcu", {}).get("part") or project_id),
-            "description": str(spec.get("description") or ""),
-            "power": spec.get("power") or {},
-            "testpoints": spec.get("testpoints") or [],
-            "board": spec.get("board") or {},
-            "dry": bool(os.environ.get("BB_EDA_DRY")),
-        }
         js = js.replace("__META__", json.dumps(meta, ensure_ascii=False))
         data = _invoke(sid, js)
     finally:
@@ -338,29 +587,47 @@ def build(project_id: str, spec: dict[str, Any]) -> dict[str, Any]:
                 "power_flags": page.get("powerFlags", 0),
                 "wires": page.get("wires", 0),
                 "blocks": page.get("blocks") or [],
+                "title_block": page.get("title_block"),
                 "erc": page.get("erc") or [],
             }
         )
     if not any(p["svg"] for p in cleaned):
         return {"ok": False, "error": "EDA_SVG_EXPORT_FAILED", "value": value, "eda": pro}
 
+    missing = value.get("missing") or []
+    missing_mcu = next((m for m in missing if str(m.get("kind") or "").lower() == "mcu" or m.get("pending")), None)
+    pending_mcu = _pending_mcu(spec, missing_mcu or value.get("pendingMcu"), project_id)
+    if pending_mcu is None and value.get("pendingMcu"):
+        pending_mcu = _pending_mcu(spec, value.get("pendingMcu"), project_id)
+    if pending_mcu is not None:
+        (dst / "eda_pending_mcu.json").write_text(
+            json.dumps(pending_mcu, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
     erc_all = [item for page in pages for item in (page.get("erc") or [])]
-    manifest = _build_manifest(pro, project, value, cleaned, erc_all)
+    manifest = _build_manifest(pro, project, value, cleaned, erc_all, meta)
     (dst / "eda_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
     placed = [c for p in cleaned for c in p.get("components", [])]
     return {
         "ok": True,
+        "title": title,
+        "board_name": board_name,
+        "version": version,
+        "applied_mcu_choice": applied_choice,
         "pages": cleaned,
         "svg": cleaned[0]["svg"],
         "svg2": cleaned[1]["svg"] if len(cleaned) > 1 else None,
         "svg3": cleaned[2]["svg"] if len(cleaned) > 2 else None,
         "project_path": str(project),
         "components": placed,
+        "placement": value.get("placement") or [],
+        "planned_wires": value.get("plannedWires") or [],
         "placed_count": value.get("totalPlaced", len(placed)),
         "total_components": value.get("totalComponents", 0),
         "bom_qty_total": value.get("bomQtyTotal", 0),
-        "missing": value.get("missing") or [],
+        "missing": missing,
+        "pending_mcu": pending_mcu,
         "unresolved": value.get("unresolved") or [],
         "net_conflicts": value.get("netConflicts") or [],
         "failed_routes": value.get("failedRoutes") or [],
@@ -368,6 +635,7 @@ def build(project_id: str, spec: dict[str, Any]) -> dict[str, Any]:
         "labels": value.get("labels", value.get("ports", 0)),
         "power_flags": value.get("powerFlags", 0),
         "wires": value.get("wires", 0),
+        "connectivity": value.get("connectivity") or {},
         "erc": erc_all,
         "erc2": cleaned[1].get("erc") if len(cleaned) > 1 else None,
         "erc3": cleaned[2].get("erc") if len(cleaned) > 2 else None,

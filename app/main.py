@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import subprocess
+import threading
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -25,6 +29,223 @@ from .store import (
 
 BASE = Path(__file__).resolve().parent
 STATIC = BASE / "static"
+DATA_ROOT = BASE.parent / "data"
+EDA_DESIGN_ROOT = DATA_ROOT / "eda_designs"
+
+# Stage gates: an artifact id missing from this list blocks "approve / 进入下一步"
+# and blocks a run that would advance past the stage. The ids match what
+# demo.build_artifacts and the real EDA generator actually write today.
+REQUIRED_ARTIFACTS: dict[str, list[str]] = {
+    "intake": ["requirements", "board_spec"],
+    "mcu": ["mcu_choice"],
+    "io": ["io_map"],
+    "power": ["power_tree"],
+    "sourcing": ["sourcing_bom", "selection_json", "library_check", "datasheet_facts"],
+    "schematic": ["schematic_netlist", "schematic_checks", "eda_schematic_svg", "eda_erc"],
+    "pcb": ["pcb_plan", "drc"],
+    "fab": ["fab_manifest", "gerber_manifest"],
+    "bringup": ["test_plan", "fault_tree"],
+}
+
+ARTIFACT_LABELS: dict[str, str] = {
+    "requirements": "需求规格 (requirements.json)",
+    "board_spec": "板框规格 (board_spec.json)",
+    "mcu_choice": "主控选择 (mcu_choice.json)",
+    "io_map": "IO 映射 (io_map.json)",
+    "power_tree": "电源树 (power_tree.json)",
+    "sourcing_bom": "选型 BOM (bom.csv)",
+    "selection_json": "选型清单 (selection.json)",
+    "library_check": "嘉立创库核对 (library_check.json)",
+    "datasheet_facts": "Datasheet 事实 (datasheet_facts.json)",
+    "schematic_netlist": "网表 (schematic.netlist.json)",
+    "schematic_checks": "原理图检查 (schematic_checks.json)",
+    "eda_schematic_svg": "嘉立创 EDA 原理图 (eda_schematic.svg)",
+    "eda_erc": "嘉立创 EDA ERC (eda_erc.json)",
+    "pcb_plan": "PCB 方案 (pcb_plan.md)",
+    "drc": "DRC 结果 (drc.json)",
+    "fab_manifest": "制造包清单 (fab_manifest.md)",
+    "gerber_manifest": "Gerber 清单 (gerber_manifest.json)",
+    "test_plan": "上电测试计划 (test_plan.md)",
+    "fault_tree": "故障树 (fault_tree.md)",
+}
+
+# --- live EDA mode -----------------------------------------------------------
+# The UI must never infer the current mode from project JSON or old chat
+# messages: `lceda-pro mode query` is the CLI's authoritative live switch (the
+# same one sys_Environment.isOfflineMode()/isHalfOfflineMode() reflect).
+
+EDA_MODE_TTL = 4.0
+_EDA_MODE_LOCK = threading.Lock()
+_EDA_MODE_CACHE: dict[str, Any] = {"at": 0.0, "value": None}
+
+EDA_MODE_INFO: dict[str, dict[str, str]] = {
+    "offline": {
+        "label": "全离线",
+        "detail": "在线器件库不可用，AT89C51RC-24PU / C613530 等在线器件搜不到。请切换到半离线/在线模式。",
+        "level": "warning",
+    },
+    "half-offline": {
+        "label": "半离线",
+        "detail": "在线器件库可用，离线工程与本地库照常使用。",
+        "level": "info",
+    },
+    "online": {
+        "label": "在线",
+        "detail": "在线模式，云端器件库可用。",
+        "level": "ok",
+    },
+    "unknown": {
+        "label": "未知",
+        "detail": "无法读取嘉立创 EDA 当前模式（未安装或 CLI 不可用）。",
+        "level": "muted",
+    },
+}
+
+
+def _normalize_eda_mode(raw: str) -> str:
+    value = str(raw or "").strip().upper().replace("-", "_")
+    return {
+        "OFFLINE": "offline",
+        "HALF_OFFLINE": "half-offline",
+        "HALFOFFLINE": "half-offline",
+        "ONLINE": "online",
+    }.get(value, "unknown")
+
+
+def _query_eda_mode() -> dict[str, Any]:
+    """Read the live EDA run mode without opening a session or generating anything."""
+    exe = getattr(eda, "EDA_EXE", None)
+    checked_at = now_iso()
+    base: dict[str, Any] = {
+        "ok": False,
+        "mode": "unknown",
+        "mode_raw": "",
+        "checked_at": checked_at,
+        "source": "lceda-pro mode query",
+        "error": "",
+    }
+    if exe is None or not Path(exe).exists():
+        return {**base, "error": "EDA_NOT_INSTALLED", **_mode_payload("unknown")}
+    try:
+        proc = subprocess.run(
+            [str(exe), "mode", "query"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=6,
+        )
+    except subprocess.TimeoutExpired:
+        return {**base, "error": "EDA_MODE_TIMEOUT", **_mode_payload("unknown")}
+    except Exception as exc:  # noqa: BLE001
+        return {**base, "error": type(exc).__name__, **_mode_payload("unknown")}
+    try:
+        payload = json.loads((proc.stdout or "").strip())
+    except json.JSONDecodeError:
+        return {**base, "error": "BAD_OUTPUT", **_mode_payload("unknown")}
+    if not isinstance(payload, dict):
+        return {**base, "error": "BAD_OUTPUT", **_mode_payload("unknown")}
+    value = payload.get("value")
+    raw = str((value or {}).get("mode") or "") if payload.get("ok") and isinstance(value, dict) else ""
+    mode = _normalize_eda_mode(raw)
+    error = ""
+    if mode == "unknown":
+        err = payload.get("error")
+        error = str((err or {}).get("code") or "MODE_UNAVAILABLE") if isinstance(err, dict) else "MODE_UNAVAILABLE"
+    return {
+        **base,
+        "ok": bool(payload.get("ok")) and mode != "unknown",
+        "mode": mode,
+        "mode_raw": raw,
+        "error": error,
+        **_mode_payload(mode),
+    }
+
+
+def _mode_payload(mode: str) -> dict[str, Any]:
+    info = EDA_MODE_INFO.get(mode, EDA_MODE_INFO["unknown"])
+    return {
+        "label": info["label"],
+        "detail": info["detail"],
+        "level": info["level"],
+        "offline": mode == "offline",
+        "half_offline": mode == "half-offline",
+        "online": mode == "online",
+    }
+
+
+def _eda_mode(force: bool = False) -> dict[str, Any]:
+    with _EDA_MODE_LOCK:
+        cached = _EDA_MODE_CACHE.get("value")
+        age = time.monotonic() - float(_EDA_MODE_CACHE.get("at") or 0.0)
+        if cached is not None and not force and age < EDA_MODE_TTL:
+            return cached
+        value = _query_eda_mode()
+        _EDA_MODE_CACHE["at"] = time.monotonic()
+        _EDA_MODE_CACHE["value"] = value
+        return value
+
+
+# --- artifact gates ----------------------------------------------------------
+
+
+def _stage_gate(project: dict[str, Any], stage_id: str) -> dict[str, Any]:
+    stage = next((s for s in project.get("stages", []) if s.get("id") == stage_id), None)
+    required = list(REQUIRED_ARTIFACTS.get(stage_id, []))
+    artifacts = (project.get("artifacts") or {}).get(stage_id) or []
+    by_id = {a.get("id"): a for a in artifacts if isinstance(a, dict)}
+    missing = [
+        {
+            "id": rid,
+            "label": ARTIFACT_LABELS.get(rid, rid),
+            "name": str((by_id.get(rid) or {}).get("name") or ""),
+        }
+        for rid in required
+        if rid not in by_id
+    ]
+    return {
+        "stage": stage_id,
+        "stage_title": str((stage or {}).get("title") or stage_id),
+        "status": str((stage or {}).get("status") or "pending"),
+        "required": required,
+        "present": [rid for rid in required if rid in by_id],
+        "missing": missing,
+        "ok": not missing,
+    }
+
+
+def _gates(project: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {str(stage.get("id")): _stage_gate(project, str(stage.get("id"))) for stage in project.get("stages", [])}
+
+
+def _missing_names(gate: dict[str, Any]) -> str:
+    return "、".join(str(item.get("label") or item.get("id")) for item in gate.get("missing") or [])
+
+
+def _gate_response(project: dict[str, Any], stage_id: str, blocking_stage: str | None = None) -> JSONResponse:
+    gate = _stage_gate(project, stage_id)
+    blocking = next((s for s in STAGES if s["id"] == blocking_stage), None) if blocking_stage else None
+    target = f"「{blocking['title']}」" if blocking else "下一步"
+    message = (
+        f"无法进入{target}：上一阶段「{gate['stage_title']}」缺少必需产物"
+        f"（{_missing_names(gate)}）。请先补齐该阶段，已阻止继续。"
+        if blocking
+        else f"「{gate['stage_title']}」缺少必需产物（{_missing_names(gate)}）。请先重新生成本阶段补齐，已阻止继续。"
+    )
+    return JSONResponse(
+        status_code=409,
+        content={
+            "ok": False,
+            "error": "MISSING_ARTIFACTS",
+            "message": message,
+            "stage": stage_id,
+            "stage_title": gate["stage_title"],
+            "blocking_stage": blocking_stage or "",
+            "blocking_stage_title": blocking["title"] if blocking else "",
+            "required": gate["required"],
+            "missing_artifacts": gate["missing"],
+        },
+    )
 
 
 @asynccontextmanager
@@ -51,9 +272,16 @@ class MessageIn(BaseModel):
 class RunIn(BaseModel):
     rerun: bool = True
     until: str | None = "schematic"
+    # force bypasses the previous-stage gate only after the user explicitly
+    # confirms "regenerate to fill the missing artifacts" in the UI.
+    force: bool = False
 
 
 class ApproveIn(BaseModel):
+    stage: str
+
+
+class AdvanceIn(BaseModel):
     stage: str
 
 
@@ -71,11 +299,29 @@ async def index() -> FileResponse:
 
 
 def _with_runtime(project: dict[str, Any]) -> dict[str, Any]:
-    return {**project, "runtime": runtime.build(project)}
+    return {
+        **project,
+        "runtime": runtime.build(project),
+        "gates": _gates(project),
+        "required_artifacts": REQUIRED_ARTIFACTS,
+    }
 
 
-def _artifact(aid: str, name: str, kind: str, content: Any, note: str = "") -> dict[str, Any]:
-    return {"id": aid, "name": name, "kind": kind, "content": content, "demo": False, "note": note}
+def _artifact(
+    aid: str,
+    name: str,
+    kind: str,
+    content: Any,
+    note: str = "",
+    file: str = "",
+    files: list[str] | None = None,
+) -> dict[str, Any]:
+    item: dict[str, Any] = {"id": aid, "name": name, "kind": kind, "content": content, "demo": False, "note": note}
+    if file:
+        item["file"] = file
+    if files:
+        item["files"] = list(files)
+    return item
 
 
 def _apply_meta(project: dict[str, Any], meta: dict[str, Any]) -> None:
@@ -110,15 +356,24 @@ def _record_agent_run(project: dict[str, Any], stage: str, data: Any, meta: dict
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
     cfg = providers.public_config()
+    status = await asyncio.to_thread(_eda_mode)
     return {
         "ok": True,
         "app": "BoardBlocks",
         "version": "0.1.0-alpha.1",
         "eda": eda.health(),
+        "eda_mode": status.get("mode"),
+        "eda_status": status,
         "provider": cfg,
         "demo_mode": cfg["provider"] == "demo" or not cfg["has_key"],
         "stages": STAGES,
     }
+
+
+@app.get("/api/eda/status")
+async def eda_status(refresh: bool = False) -> dict[str, Any]:
+    """Live JLCEDA run mode. Never derived from project JSON or chat history."""
+    return await asyncio.to_thread(_eda_mode, refresh)
 
 
 @app.get("/api/eda/probe")
@@ -164,6 +419,17 @@ async def run(project_id: str, data: RunIn | None = None) -> dict[str, Any]:
     until = (data.until if data else "schematic") or None
     if until and until not in {s["id"] for s in STAGES}:
         raise HTTPException(status_code=400, detail=f"unknown stage: {until}")
+    force = bool(data.force) if data else False
+    if until and not force:
+        order = [s["id"] for s in STAGES]
+        prev_id = order[order.index(until) - 1] if order.index(until) > 0 else None
+        prev_stage = next((s for s in project.get("stages", []) if s.get("id") == prev_id), None)
+        # Only gate when the previous stage was already produced: a fresh
+        # project has nothing to lose and must be able to start.
+        if prev_stage and prev_stage.get("status") in {"done", "approved"}:
+            gate = _stage_gate(project, prev_id or "")
+            if not gate["ok"]:
+                return _gate_response(project, prev_id or "", blocking_stage=until)
     reset_for_run(project)
     save_project(project)
     task = asyncio.create_task(_run_project(project_id, until))
@@ -186,7 +452,7 @@ async def reset(project_id: str) -> dict[str, Any]:
 
 
 @app.post("/api/projects/{project_id}/approve")
-async def approve(project_id: str, data: ApproveIn) -> dict[str, Any]:
+async def approve(project_id: str, data: ApproveIn) -> Any:
     project = get_project(project_id)
     if not project:
         raise HTTPException(status_code=404, detail="project not found")
@@ -195,10 +461,52 @@ async def approve(project_id: str, data: ApproveIn) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="stage not found")
     if stage.get("status") != "done":
         raise HTTPException(status_code=409, detail="stage is not done")
+    gate = _stage_gate(project, data.stage)
+    if not gate["ok"]:
+        return _gate_response(project, data.stage)
     stage["status"] = "approved"
     project["updated_at"] = now_iso()
     save_project(project)
     return _with_runtime(project)
+
+
+@app.post("/api/projects/{project_id}/advance")
+async def advance(project_id: str, data: AdvanceIn) -> Any:
+    """通过当前阶段并前进到下一阶段，产物不齐时拒绝并返回 missing_artifacts。"""
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    stages = project.get("stages", [])
+    index = next((i for i, s in enumerate(stages) if s.get("id") == data.stage), None)
+    if index is None:
+        raise HTTPException(status_code=404, detail="stage not found")
+    stage = stages[index]
+    if stage.get("status") not in {"done", "approved"}:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "ok": False,
+                "error": "STAGE_NOT_DONE",
+                "message": f"「{stage.get('title', data.stage)}」还没有生成完成，无法进入下一步。",
+                "stage": data.stage,
+                "missing_artifacts": [],
+            },
+        )
+    gate = _stage_gate(project, data.stage)
+    if not gate["ok"]:
+        return _gate_response(project, data.stage)
+    stage["status"] = "approved"
+    next_stage = stages[index + 1] if index + 1 < len(stages) else None
+    if next_stage:
+        project["current_stage"] = next_stage["id"]
+    project["updated_at"] = now_iso()
+    save_project(project)
+    return {
+        "ok": True,
+        "advanced_to": next_stage["id"] if next_stage else None,
+        "advanced_to_title": next_stage["title"] if next_stage else "",
+        "project": _with_runtime(project),
+    }
 
 
 @app.post("/api/projects/{project_id}/message")
@@ -294,6 +602,137 @@ def _find_artifact(project: dict[str, Any], artifact_id: str) -> dict[str, Any] 
     return None
 
 
+def _eda_safe(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", name or "page")
+
+
+def _design_dir(project_id: str) -> Path | None:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", project_id or ""):
+        return None
+    return EDA_DESIGN_ROOT / project_id
+
+
+def _eda_page_name(project: dict[str, Any], artifact_id: str) -> str:
+    match = re.fullmatch(r"eda_schematic(?:_p(\d+))?_svg", artifact_id)
+    if not match:
+        return ""
+    index = int(match.group(1) or 1) - 1
+    manifest = _find_artifact(project, "eda_manifest") or {}
+    content = manifest.get("content")
+    pages = content.get("pages") if isinstance(content, dict) else None
+    if not isinstance(pages, list) or index >= len(pages) or not isinstance(pages[index], dict):
+        return ""
+    return str(pages[index].get("name") or "")
+
+
+def _artifact_file_candidates(
+    project: dict[str, Any],
+    stage_id: str,
+    artifact: dict[str, Any],
+    design_dir: Path,
+) -> list[Path]:
+    aid = str(artifact.get("id") or "")
+    name = str(artifact.get("name") or "")
+    candidates: list[Path] = []
+    if artifact.get("file"):
+        candidates.append(Path(str(artifact["file"])))
+    for raw in artifact.get("files") or []:
+        if raw:
+            candidates.append(Path(str(raw)))
+    if name:
+        candidates.append(design_dir / name)
+    if aid == "eda_manifest":
+        candidates.append(design_dir / "eda_manifest.json")
+    elif aid == "eda_erc":
+        candidates.extend(sorted(design_dir.glob("eda_*_erc.json")))
+    elif aid.endswith("_svg"):
+        page = _eda_page_name(project, aid)
+        if page:
+            candidates.append(design_dir / f"eda_{_eda_safe(page)}.svg")
+    return candidates
+
+
+def _remove_artifact_files(
+    project_id: str,
+    stage_id: str,
+    artifact: dict[str, Any],
+    project: dict[str, Any],
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Delete the artifact's own files under data/eda_designs/<project_id> only."""
+    design_dir = _design_dir(project_id)
+    if design_dir is None or not design_dir.is_dir():
+        return [], []
+    try:
+        root = design_dir.resolve()
+    except OSError:
+        return [], []
+    removed: list[str] = []
+    failed: list[dict[str, str]] = []
+    seen: set[Path] = set()
+    for candidate in _artifact_file_candidates(project, stage_id, artifact, design_dir):
+        try:
+            path = candidate.resolve()
+        except OSError:
+            continue
+        if path in seen:
+            continue
+        seen.add(path)
+        if not path.is_relative_to(root):
+            continue
+        if path.suffix.lower() not in {".svg", ".json", ".md", ".csv", ".txt"}:
+            continue
+        if not path.is_file():
+            continue
+        try:
+            path.unlink()
+        except OSError as exc:
+            failed.append({"path": str(path), "error": type(exc).__name__})
+        else:
+            removed.append(str(path))
+    return removed, failed
+
+
+async def _delete_artifact(project_id: str, stage_id: str, artifact_id: str) -> dict[str, Any]:
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    stage = next((s for s in project.get("stages", []) if s.get("id") == stage_id), None)
+    if stage is None:
+        raise HTTPException(status_code=404, detail="stage not found")
+    artifacts = (project.get("artifacts") or {}).get(stage_id)
+    if not isinstance(artifacts, list):
+        raise HTTPException(status_code=404, detail="stage has no artifacts")
+    artifact = next((a for a in artifacts if a.get("id") == artifact_id), None)
+    if artifact is None:
+        raise HTTPException(status_code=404, detail="artifact not found")
+    removed, failed = _remove_artifact_files(project_id, stage_id, artifact, project)
+    artifacts.remove(artifact)
+    stage["artifacts"] = [str(a.get("id")) for a in artifacts if isinstance(a, dict)]
+    save_project(project)
+    gate = _stage_gate(project, stage_id)
+    return {
+        "ok": True,
+        "deleted": artifact_id,
+        "stage": stage_id,
+        "deleted_artifact": {"id": artifact.get("id"), "name": artifact.get("name"), "kind": artifact.get("kind")},
+        "files_removed": removed,
+        "files_failed": failed,
+        "gate": gate,
+        "project": _with_runtime(project),
+    }
+
+
+@app.delete("/api/projects/{project_id}/artifacts/{stage_id}/{artifact_id}")
+async def delete_artifact(project_id: str, stage_id: str, artifact_id: str) -> dict[str, Any]:
+    return await _delete_artifact(project_id, stage_id, artifact_id)
+
+
+@app.post("/api/projects/{project_id}/artifacts/{stage_id}/{artifact_id}/delete")
+async def delete_artifact_post(project_id: str, stage_id: str, artifact_id: str) -> dict[str, Any]:
+    """POST alias for clients/proxies that cannot send DELETE."""
+    return await _delete_artifact(project_id, stage_id, artifact_id)
+
+
 async def _run_project(project_id: str, until_stage: str | None = None) -> None:
     project = get_project(project_id)
     if not project:
@@ -358,6 +797,8 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
             eda_result = await asyncio.to_thread(eda_schematic.build, project_id, live["spec"])
             if eda_result.get("ok"):
                 pages = eda_result.get("pages") or []
+                project_path = str(eda_result.get("project_path") or "")
+                design_dir = Path(project_path).parent if project_path else None
                 new_artifacts = []
                 for idx, page in enumerate(pages):
                     aid = "eda_schematic_svg" if idx == 0 else f"eda_schematic_p{idx + 1}_svg"
@@ -369,8 +810,13 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
                             "svg",
                             page.get("svg"),
                             f"嘉立创 EDA 真实导出：{page.get('name')} 页；分块框选 + 网络端口。",
+                            file=str(page.get("svg_path") or ""),
                         )
                     )
+                erc_files = [
+                    str(design_dir / f"eda_{_eda_safe(str(page.get('name') or f'P{idx + 1}'))}_erc.json")
+                    for idx, page in enumerate(pages)
+                ] if design_dir else []
                 new_artifacts.append(
                     _artifact(
                         "eda_erc",
@@ -378,6 +824,7 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
                         "json",
                         eda_result.get("erc") or [],
                         "嘉立创 EDA sch_Drc.check 真实返回值。",
+                        files=erc_files,
                     )
                 )
                 new_artifacts.append(
@@ -387,6 +834,7 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
                         "json",
                         eda_result.get("manifest") or {},
                         "真实 EDA 工程、分页、器件与缺失清单。",
+                        file=str(design_dir / "eda_manifest.json") if design_dir else "",
                     )
                 )
                 artifacts["schematic"][0:0] = new_artifacts

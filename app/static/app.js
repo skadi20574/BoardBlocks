@@ -1,3 +1,5 @@
+const DISMISS_KEY = "boardblocks.notice.dismissed";
+
 const state = {
   health: null,
   settings: null,
@@ -7,10 +9,42 @@ const state = {
   artifactId: null,
   pollTimer: null,
   busy: false,
+  edaStatus: null,
+  gateNotice: null,
+  activeNotice: null,
+  dismissed: new Set(loadDismissed()),
 };
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+function loadDismissed() {
+  try {
+    const raw = JSON.parse(sessionStorage.getItem(DISMISS_KEY) || "[]");
+    return Array.isArray(raw) ? raw.filter((item) => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistDismissed() {
+  try {
+    sessionStorage.setItem(DISMISS_KEY, JSON.stringify([...state.dismissed]));
+  } catch {
+    /* sessionStorage may be unavailable; dismissal then lasts for this page only. */
+  }
+}
+
+function clearDismissals(prefixes) {
+  let changed = false;
+  for (const key of [...state.dismissed]) {
+    if (prefixes.some((prefix) => key.startsWith(prefix))) {
+      state.dismissed.delete(key);
+      changed = true;
+    }
+  }
+  if (changed) persistDismissed();
+}
 
 function esc(value) {
   return String(value ?? "")
@@ -28,7 +62,15 @@ async function api(path, options = {}) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.detail || data.message || `HTTP ${res.status}`);
+    const detail = data.detail;
+    const message =
+      (typeof detail === "string" ? detail : detail?.message) ||
+      data.message ||
+      `HTTP ${res.status}`;
+    const error = new Error(message);
+    error.status = res.status;
+    error.data = data;
+    throw error;
   }
   return data;
 }
@@ -39,6 +81,179 @@ function toast(message) {
   el.hidden = false;
   clearTimeout(toast._timer);
   toast._timer = setTimeout(() => { el.hidden = true; }, 3800);
+}
+
+const EDA_MODES = {
+  offline: {
+    short: "全离线",
+    label: "全离线",
+    detail: "在线器件库不可用，AT89C51RC-24PU / C613530 等在线器件搜不到。请切换到半离线/在线模式。",
+    level: "warning",
+  },
+  "half-offline": {
+    short: "半离线",
+    label: "半离线（在线库可用）",
+    detail: "在线器件库可用，离线工程与本地库照常使用。",
+    level: "info",
+  },
+  online: {
+    short: "在线",
+    label: "在线",
+    detail: "在线模式，云端器件库可用。",
+    level: "ok",
+  },
+  unknown: {
+    short: "状态未知",
+    label: "状态未知",
+    detail: "无法读取嘉立创 EDA 当前模式（未安装或 CLI 不可用）。",
+    level: "muted",
+  },
+};
+
+/* The EDA mode always comes from GET /api/eda/status (live `lceda-pro mode
+   query`), never from project.eda_mode or old chat messages: those are frozen
+   snapshots and previously caused a stale "全离线" banner. */
+function edaModeView() {
+  const status = state.edaStatus || state.health?.eda_status || null;
+  const mode = String(status?.mode || "unknown").toLowerCase();
+  const info = EDA_MODES[mode] || EDA_MODES.unknown;
+  return { status, mode, info };
+}
+
+function renderEdaChip() {
+  const chip = $("#edaChip");
+  if (!chip) return;
+  const eda = state.health?.eda;
+  const view = edaModeView();
+  if (!eda?.found) {
+    chip.className = "chip warn";
+    chip.innerHTML = `<i class="dot"></i> EDA 未安装`;
+    chip.title = view.info.detail;
+    return;
+  }
+  const shortVersion = String(eda.version || "").split(".e")[0];
+  chip.className = view.mode === "offline" ? "chip warn" : "chip ok";
+  chip.innerHTML = `<i class="dot"></i> EDA ${esc(shortVersion)} · ${esc(view.info.short)}`;
+  chip.title = [eda.path, view.info.detail, "点击重新检测"].filter(Boolean).join(" · ");
+}
+
+async function refreshEdaStatus(force = false) {
+  try {
+    state.edaStatus = await api(`/api/eda/status${force ? "?refresh=1" : ""}`);
+  } catch (err) {
+    state.edaStatus = {
+      ok: false,
+      mode: "unknown",
+      label: "未知",
+      level: "muted",
+      detail: `状态读取失败：${err.message}`,
+      offline: false,
+      half_offline: false,
+      online: false,
+    };
+  }
+  renderEdaChip();
+  renderNotice();
+  return state.edaStatus;
+}
+
+function modeNotice() {
+  const { mode, info, status } = edaModeView();
+  if (mode !== "offline" && mode !== "half-offline") return null;
+  return {
+    kind: "eda",
+    key: `eda:${mode}`,
+    tag: mode === "offline" ? "EDA 全离线" : "EDA 半离线",
+    level: info.level,
+    text: `当前嘉立创 EDA 为${info.label}模式：${info.detail}`,
+    title: status?.checked_at ? `实时检测于 ${status.checked_at} · 点击右侧 × 关闭本次提示` : "",
+  };
+}
+
+function gateNotice(gate, options = {}) {
+  if (!gate || gate.ok || !(gate.missing || []).length) return null;
+  const names = gate.missing.map((item) => item.label || item.id).join("、");
+  const ids = gate.missing.map((item) => item.id).sort().join(",");
+  const stageTitle = gate.stage_title || gate.stage || "";
+  const blockingTitle = options.blockingTitle || "";
+  const text = blockingTitle
+    ? `无法进入「${blockingTitle}」：上一阶段「${stageTitle}」缺少 ${names}，已阻止继续。`
+    : `「${stageTitle}」缺少必需产物：${names}，已阻止继续。`;
+  return {
+    kind: "gate",
+    key: `gate:${state.project?.id || ""}:${gate.stage}:${ids}`,
+    tag: "阶段门",
+    level: "danger",
+    text,
+    action: options.action || null,
+  };
+}
+
+function setGateNotice(gate, options = {}) {
+  state.gateNotice = gateNotice(gate, options);
+  renderNotice();
+}
+
+function renderNotice() {
+  const candidates = [];
+  if (state.gateNotice) candidates.push(state.gateNotice);
+  const mode = modeNotice();
+  if (mode) candidates.push(mode);
+  const notice = candidates.find((item) => !state.dismissed.has(item.key)) || null;
+  state.activeNotice = notice;
+  const el = $("#topNotice");
+  document.body.classList.toggle("has-notice", !!notice);
+  if (!notice) {
+    el.hidden = true;
+    return;
+  }
+  el.hidden = false;
+  el.dataset.level = notice.level || "info";
+  el.title = [notice.title, notice.text].filter(Boolean).join("\n");
+  $("#noticeTag").textContent = notice.tag || "通知";
+  $("#noticeText").textContent = notice.text || "";
+  const action = $("#noticeAction");
+  if (notice.action && typeof notice.action.run === "function") {
+    action.hidden = false;
+    action.textContent = notice.action.label || "处理";
+    action.onclick = () => {
+      const run = notice.action.run;
+      state.gateNotice = null;
+      renderNotice();
+      run();
+    };
+  } else {
+    action.hidden = true;
+    action.onclick = null;
+  }
+}
+
+function dismissNotice() {
+  const notice = state.activeNotice;
+  if (notice) {
+    state.dismissed.add(notice.key);
+    persistDismissed();
+  }
+  if (notice?.kind === "gate") state.gateNotice = null;
+  renderNotice();
+}
+
+function handleBlocked(err, retry = null) {
+  const data = err?.data || {};
+  const missing = Array.isArray(data.missing_artifacts) ? data.missing_artifacts : [];
+  if (!missing.length) return false;
+  const gate = { stage: data.stage, stage_title: data.stage_title, missing, ok: false };
+  const action = retry
+    ? { label: "补齐重新生成", run: () => runProject({ until: retry.until, force: true }) }
+    : null;
+  setGateNotice(gate, { blockingTitle: data.blocking_stage_title || "", action });
+  toast(data.message || err?.message || "缺少必需产物，已阻止继续");
+  return true;
+}
+
+function handleApiError(err) {
+  if (err?.status === 409 && handleBlocked(err)) return;
+  toast(err?.message || "操作失败");
 }
 
 function stageOf(id) {
@@ -68,22 +283,7 @@ function currentArtifact() {
 
 function renderTop() {
   const p = state.project;
-  const modeBanner = $("#edaModeBanner");
-  if (modeBanner) {
-    const offline = p?.eda_mode === "offline";
-    modeBanner.classList.toggle("hidden", !offline);
-  }
-  const eda = state.health?.eda;
-  const edaChip = $("#edaChip");
-  if (eda?.found) {
-    const shortVersion = String(eda.version || "").split(".e")[0];
-    edaChip.className = "chip ok";
-    edaChip.innerHTML = `<i class="dot"></i> EDA ${esc(shortVersion)}`;
-    edaChip.title = (eda.path || "") + (eda.probe ? ` · ${eda.probe} · connected=${eda.connected}` : " · 点击检查");
-  } else {
-    edaChip.className = "chip warn";
-    edaChip.innerHTML = `<i class="dot"></i> EDA 未安装`;
-  }
+  renderEdaChip();
 
   const s = state.settings || {};
   const modelChip = $("#modelChip");
@@ -151,11 +351,14 @@ function renderStages() {
 function renderStage() {
   const p = state.project;
   const stage = currentStage();
+  const gateNote = $("#gateNote");
   if (!p || !stage) {
     $("#stageKicker").textContent = "STAGE 01 / 08";
     $("#stageTitle").textContent = "需求";
     $("#stageDesc").textContent = "把一句需求变成可执行的需求与板框规格。";
     $("#stageActions").innerHTML = "";
+    gateNote.hidden = true;
+    gateNote.innerHTML = "";
     return;
   }
   const idx = stageIndex(stage.id);
@@ -163,6 +366,19 @@ function renderStage() {
   $("#stageTitle").textContent = stage.title;
   $("#stageDesc").textContent = stage.description || "";
 
+  const gate = p.gates?.[stage.id];
+  const produced = stage.status === "done" || stage.status === "approved";
+  const gateBlocked = !!gate && !gate.ok && produced && (gate.missing || []).length > 0;
+  if (gateBlocked) {
+    const names = gate.missing.map((item) => `<b>${esc(item.label || item.id)}</b>`).join("、");
+    gateNote.innerHTML = `<span class="gate-tag">门禁</span><span>缺少必需产物：${names}。补齐前不能通过本阶段，也不能进入下一步。</span>`;
+    gateNote.hidden = false;
+  } else {
+    gateNote.hidden = true;
+    gateNote.innerHTML = "";
+  }
+
+  const nextStage = p.stages[idx + 1] || null;
   const actions = [];
   if (p.running) {
     actions.push(`<button class="btn" disabled>生成中…</button>`);
@@ -172,17 +388,28 @@ function renderStage() {
     actions.push(`<button class="btn primary" id="rerunBtn">重新生成到原理图</button>`);
   }
   if (stage.status === "done") {
-    actions.push(`<button class="btn ghost" id="approveBtn">通过本阶段</button>`);
+    actions.push(`<button class="btn ghost${gateBlocked ? " gate-blocked" : ""}" id="approveBtn" title="${gateBlocked ? "缺少必需产物，无法通过" : "标记本阶段为已通过"}">通过本阶段</button>`);
   } else if (stage.status === "approved") {
     actions.push(`<button class="btn ghost" disabled>已通过</button>`);
+  }
+  if (produced) {
+    const label = nextStage ? "进入下一步" : "最后一步";
+    const title = !nextStage
+      ? "已是最后一步"
+      : gateBlocked
+        ? `缺少必需产物：${gate.missing.map((item) => item.label || item.id).join("、")}`
+        : `通过「${stage.title}」并进入「${nextStage.title}」`;
+    actions.push(`<button class="btn ghost${gateBlocked ? " gate-blocked" : ""}" id="advanceBtn"${nextStage ? "" : " disabled"} title="${esc(title)}">${label}</button>`);
   }
   actions.push(`<button class="btn ghost" id="resetBtn">重置</button>`);
   $("#stageActions").innerHTML = actions.join("");
 
   const runBtn = $("#runBtn") || $("#rerunBtn");
-  if (runBtn) runBtn.addEventListener("click", runProject);
+  if (runBtn) runBtn.addEventListener("click", () => runProject());
   const approveBtn = $("#approveBtn");
   if (approveBtn) approveBtn.addEventListener("click", approveStage);
+  const advanceBtn = $("#advanceBtn");
+  if (advanceBtn) advanceBtn.addEventListener("click", advanceStage);
   $("#resetBtn")?.addEventListener("click", resetProject);
 }
 
@@ -251,9 +478,12 @@ function renderChat() {
     const role = m.role === "user" ? "user" : "assistant";
     const who = role === "user" ? "YOU" : "BOARDBLOCKS";
     const localControl = m.provider === "demo" && /^开始生成/.test(m.content || "");
+    const historicalMode = m.provider === "eda-mode";
     const meta = localControl
       ? `<div class="meta">local control · no model call</div>`
-      : (m.provider ? `<div class="meta">${esc(m.provider)}</div>` : "");
+      : historicalMode
+        ? `<div class="meta">历史模式快照 · 不代表当前 EDA 环境</div>`
+        : (m.provider ? `<div class="meta">${esc(m.provider)}</div>` : "");
     return `<div class="msg ${role}"><div class="who">${who}</div><div class="bubble">${inlineMarkdown(esc(m.content))}</div>${meta}</div>`;
   }).join("");
   log.scrollTop = log.scrollHeight;
@@ -274,14 +504,41 @@ function renderArtifacts() {
   if (!artifacts.some((a) => a.id === state.artifactId)) {
     state.artifactId = artifacts[0].id;
   }
+  const stage = currentStage();
+  const required = new Set((stage && state.project?.gates?.[stage.id]?.required) || []);
   tabs.innerHTML = artifacts.map((a) => `
-    <button class="artifact-tab ${a.id === state.artifactId ? "active" : ""}" data-artifact="${esc(a.id)}">
-      ${esc(a.name)}
-    </button>`).join("");
+    <span class="artifact-tab-wrap">
+      <button class="artifact-tab ${a.id === state.artifactId ? "active" : ""}" data-artifact="${esc(a.id)}">
+        ${esc(a.name)}
+      </button>
+      <button class="artifact-tab-del" data-del-artifact="${esc(a.id)}" type="button"
+        title="${required.has(a.id) ? "必需产物；删除后阶段门禁会阻止继续" : "删除该产物"}：${esc(a.name)}"
+        aria-label="删除 ${esc(a.name)}">×</button>
+    </span>`).join("");
   $$(".artifact-tab").forEach((el) => {
     el.addEventListener("click", () => {
       state.artifactId = el.dataset.artifact;
       renderArtifacts();
+    });
+  });
+  $$(".artifact-tab-del").forEach((el) => {
+    let timer = null;
+    el.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (el.dataset.armed === "1") {
+        clearTimeout(timer);
+        deleteArtifact(el.dataset.delArtifact);
+        return;
+      }
+      el.dataset.armed = "1";
+      el.classList.add("armed");
+      el.textContent = "✓";
+      el.title = "再点一次确认删除（3 秒内）";
+      timer = setTimeout(() => {
+        el.dataset.armed = "";
+        el.classList.remove("armed");
+        el.textContent = "×";
+      }, 3000);
     });
   });
   renderArtifact(artifacts.find((a) => a.id === state.artifactId) || artifacts[0], view, note);
@@ -404,18 +661,24 @@ function renderAll() {
   renderChat();
   renderArtifacts();
   renderRuntime();
+  renderNotice();
 }
 
-async function selectProject(id) {
+async function selectProject(id, { clearNotices = true } = {}) {
   if (!id) return;
   try {
     const project = await api(`/api/projects/${encodeURIComponent(id)}`);
     state.project = project;
     state.stageId = project.current_stage || project.stages?.[0]?.id || "intake";
     state.artifactId = null;
+    state.gateNotice = null;
+    // A real project switch (or re-detect) re-arms dismissed notices; a plain
+    // page reload keeps the "closed for this session" decision.
+    if (clearNotices) clearDismissals(["gate:", "eda:"]);
     renderAll();
     if (project.running) startPolling();
     else stopPolling();
+    await refreshEdaStatus(true);
   } catch (err) {
     toast(`打开项目失败：${err.message}`);
   }
@@ -443,18 +706,20 @@ async function createProject() {
   }
 }
 
-async function runProject() {
+async function runProject({ until = "schematic", force = false } = {}) {
   if (!state.project) return;
   try {
     const res = await api(`/api/projects/${encodeURIComponent(state.project.id)}/run`, {
       method: "POST",
-      body: JSON.stringify({ rerun: true, until: "schematic" }),
+      body: JSON.stringify({ rerun: true, until, force }),
     });
     state.project = res.project || state.project;
+    state.gateNotice = null;
     renderAll();
     startPolling();
-    toast("开始生成，阶段会依次点亮");
+    toast(force ? "已强制重新生成，缺失产物会在本轮补齐" : "开始生成，阶段会依次点亮");
   } catch (err) {
+    if (err.status === 409 && handleBlocked(err, { until })) return;
     toast(`启动失败：${err.message}`);
   }
 }
@@ -465,6 +730,7 @@ async function resetProject() {
     state.project = await api(`/api/projects/${encodeURIComponent(state.project.id)}/reset`, { method: "POST" });
     state.stageId = "intake";
     state.artifactId = null;
+    state.gateNotice = null;
     stopPolling();
     renderAll();
     toast("已重置到需求阶段");
@@ -475,16 +741,80 @@ async function resetProject() {
 
 async function approveStage() {
   const stage = currentStage();
-  if (!stage) return;
+  if (!stage || !state.project) return;
+  const gate = state.project.gates?.[stage.id];
+  if (gate && !gate.ok && (gate.missing || []).length) {
+    setGateNotice(gate, { action: { label: "补齐重新生成", run: () => runProject({ until: stage.id, force: true }) } });
+    toast(`缺少必需产物：${gate.missing.map((item) => item.label || item.id).join("、")}，不能通过`);
+    return;
+  }
   try {
     state.project = await api(`/api/projects/${encodeURIComponent(state.project.id)}/approve`, {
       method: "POST",
       body: JSON.stringify({ stage: stage.id }),
     });
+    state.gateNotice = null;
     renderAll();
     toast(`${stage.title}已通过`);
   } catch (err) {
+    if (err.status === 409 && handleBlocked(err, { until: stage.id })) return;
     toast(`通过失败：${err.message}`);
+  }
+}
+
+async function advanceStage() {
+  const stage = currentStage();
+  if (!stage || !state.project) return;
+  const next = state.project.stages[stageIndex(stage.id) + 1] || null;
+  const gate = state.project.gates?.[stage.id];
+  if (gate && !gate.ok && (gate.missing || []).length) {
+    setGateNotice(gate, {
+      blockingTitle: next?.title || "",
+      action: { label: "补齐重新生成", run: () => runProject({ until: stage.id, force: true }) },
+    });
+    toast(`缺少必需产物：${gate.missing.map((item) => item.label || item.id).join("、")}，不能进入下一步`);
+    return;
+  }
+  try {
+    const res = await api(`/api/projects/${encodeURIComponent(state.project.id)}/advance`, {
+      method: "POST",
+      body: JSON.stringify({ stage: stage.id }),
+    });
+    state.project = res.project || state.project;
+    if (res.advanced_to) state.stageId = res.advanced_to;
+    state.artifactId = null;
+    state.gateNotice = null;
+    renderAll();
+    toast(res.advanced_to ? `已通过「${stage.title}」，进入「${res.advanced_to_title || res.advanced_to}」` : `「${stage.title}」已通过`);
+  } catch (err) {
+    if (err.status === 409 && handleBlocked(err, { until: stage.id })) return;
+    toast(`进入下一步失败：${err.message}`);
+  }
+}
+
+async function deleteArtifact(artifactId) {
+  const stage = currentStage();
+  if (!stage || !state.project) return;
+  const artifact = currentArtifacts().find((item) => item.id === artifactId);
+  if (!artifact) return;
+  try {
+    const res = await api(
+      `/api/projects/${encodeURIComponent(state.project.id)}/artifacts/${encodeURIComponent(stage.id)}/${encodeURIComponent(artifactId)}`,
+      { method: "DELETE" },
+    );
+    state.project = res.project || state.project;
+    if (state.artifactId === artifactId) state.artifactId = null;
+    renderAll();
+    const gate = res.gate || state.project.gates?.[stage.id];
+    if (gate && !gate.ok && (gate.missing || []).length) {
+      setGateNotice(gate, { action: { label: "补齐重新生成", run: () => runProject({ until: stage.id, force: true }) } });
+      toast(`已删除 ${artifact.name}；本阶段缺少必需产物，下一步已被阻止`);
+    } else {
+      const files = (res.files_removed || []).length;
+      toast(`已删除 ${artifact.name}${files ? `（同时删除 ${files} 个落盘文件）` : ""}`);
+    }
+  } catch (err) {
+    handleApiError(err);
   }
 }
 
@@ -508,6 +838,7 @@ function startPolling() {
       if (!p.running) {
         stopPolling();
         await refreshProjects();
+        await refreshEdaStatus(true);
         renderTop();
         if (wasRunning) toast("方案生成完成");
       }
@@ -566,9 +897,11 @@ async function probeEda() {
   try {
     const eda = await api("/api/eda/probe");
     state.health = { ...(state.health || {}), eda };
-    renderTop();
+    clearDismissals(["eda:"]);
+    await refreshEdaStatus(true);
+    const status = state.edaStatus || {};
     const stateText = eda.connected ? "bridge 在线" : "已安装，bridge 未启动";
-    toast(`EDA ${String(eda.version || "").split(".e")[0]} · ${stateText}`);
+    toast(`EDA ${String(eda.version || "").split(".e")[0]} · ${stateText} · ${status.label || "模式未知"}`);
   } catch (err) {
     toast(`EDA 检查失败：${err.message}`);
   }
@@ -605,6 +938,7 @@ function bind() {
   });
   $("#settingsBtn").addEventListener("click", openSettings);
   $("#edaChip").addEventListener("click", probeEda);
+  $("#noticeClose").addEventListener("click", dismissNotice);
   $("#permissionBtn").addEventListener("click", (e) => {
     e.stopPropagation();
     const pop = $("#permissionPopover");
@@ -654,23 +988,35 @@ function bind() {
 async function init() {
   bind();
   try {
-    const [health, settings, projects] = await Promise.all([
+    const [health, settings, projects, edaStatus] = await Promise.all([
       api("/api/health"),
       api("/api/settings"),
       api("/api/projects"),
+      api("/api/eda/status").catch(() => null),
     ]);
     state.health = health;
     state.settings = settings;
     state.projects = projects;
+    if (edaStatus) state.edaStatus = edaStatus;
     renderTop();
+    renderNotice();
     if (projects.length) {
-      await selectProject(projects[0].id);
+      await selectProject(projects[0].id, { clearNotices: false });
     } else {
       $("#projectModal").hidden = false;
     }
   } catch (err) {
     toast(`启动失败：${err.message}`);
   }
+  // Re-read the live EDA mode periodically and when the tab regains focus so a
+  // mode switch in JLCEDA is reflected without reloading the project.
+  setInterval(() => {
+    if (!document.hidden) refreshEdaStatus(false);
+  }, 12000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refreshEdaStatus(false);
+  });
+  window.addEventListener("focus", () => refreshEdaStatus(false));
 }
 
 init();

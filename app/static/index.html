@@ -38,9 +38,11 @@
     </div>
   </header>
 
-  <div class="eda-mode-banner hidden" id="edaModeBanner" role="status">
-    <strong>EDA 全离线模式</strong>
-    <span>在线器件库不可用，AT89C51RC-24PU 等器件无法搜索。请切换到半离线/在线模式后重试。</span>
+  <div class="top-notice" id="topNotice" role="status" aria-live="polite" hidden>
+    <span class="notice-tag" id="noticeTag">EDA</span>
+    <span class="notice-text" id="noticeText"></span>
+    <button class="notice-action" id="noticeAction" type="button" hidden>补齐重新生成</button>
+    <button class="notice-close" id="noticeClose" type="button" aria-label="关闭通知" title="关闭（本次会话不再提示；切换项目或重新检测会再出现）">×</button>
   </div>
 
   <div class="app">
@@ -70,6 +72,8 @@
         </div>
         <div class="stage-actions" id="stageActions"></div>
       </section>
+
+      <div class="gate-note" id="gateNote" hidden></div>
 
       <section class="content-grid">
         <div class="panel chat-panel">
