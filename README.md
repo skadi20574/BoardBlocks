@@ -40,11 +40,12 @@ python run.py
 - **真实嘉立创 EDA 专业版原理图**：`eda_schematic.svg` + `eda_schematic_p2.svg` + `eda_erc.json` + `eda_manifest.json`
   - 数据驱动：只读取 `design.components` / `design.nets`，无固定 ref、固定型号、固定坐标表；匹配失败进入 `missing`，不做错误替换
   - 真实 EDA 专业版校验：`JLCEDA Pro 4.1.126`，`endpoint=JLCEDAPro...`；标准版会被拒绝
-  - 测试项目：29 个 BOM 器件，放置 28 个；`U1 AT89C51-24PU` 系统库无此型号，按规则报告 missing
-  - 2 页、8 个分块、38 个网络标签、30 段连线、29 个电源/地标志
-  - 分块：POWER、RTC/CLOCK、OUTPUT、DISPLAY、TEST POINTS、MCU/CLOCK/RESET、INPUT、INTERFACE/DEBUG
-  - 验证：分块框重叠 0、器件重叠 0、裁切 0、重复共线段 0；真实 ERC 29 条 warning（0 error/fatal）
-  - 复杂/跨块网络用真实**网络标签**（`SCH_PrimitiveAttribute.createNetLabel`），块内两引脚网络尝试短线，避免长线共用通道
+  - 半离线/在线库下：29 个 BOM 器件**全部放置**；`AT89C51-24PU` 经模糊分页检索命中 `AT89C51RC-24PU`（C613530）
+  - 2 页、8 个分块、57 个网络标签、1 条本地短线、33 个电源/地标志
+  - 分块：MCU/CLOCK/RESET、POWER、RTC/CLOCK、OUTPUT、DISPLAY、TEST POINTS、INPUT、INTERFACE/DEBUG
+  - 验证：分块框重叠 0、器件重叠 0、裁切 0、重复共线段 0；真实 ERC 19 条 warning（0 error/fatal）
+  - 复杂/跨块网络用真实**网络标签**（`SCH_PrimitiveAttribute.createNetLabel`），块内两引脚网络尝试短线
+  - EDA 工作模式检测：`sys_Environment`；检测到全离线时 WebUI 顶部显示橙色提示，要求切换半离线/在线
 - 对话框下方运行状态条：模型 / 推理档位 / 轮次 / 步骤 / tok/s / token / 缓存命中 / 上下文估算
 - “本轮权限” popover：项目读写、EDA 探测、EDA 写入、模型 API、网络、安装、下载
 - DeepSeek / OpenAI-compatible 模型设置
@@ -79,9 +80,9 @@ python run.py
 
 ## 当前边界
 
-现在已有一张**真实由嘉立创 EDA 专业版生成并导出的两页原理图**：29 个 BOM 器件中放置 28 个，2 页、8 个分块、38 个网络标签、30 段连线。唯一缺失是 `U1 AT89C51-24PU`——本地系统库没有该精确符号；选型阶段已模糊给出同封装 8051 候选（如 `STC89C51RC-40I-PDIP40`、`AT89S52-24PU`），需要用户确认替代或上传 `AT89C51RC-24PU` 符号。
+现在已有一张**真实由嘉立创 EDA 专业版生成并导出的两页原理图**：29 个 BOM 器件全部放置；当前 EDA 为半离线模式，在线库可检索到 `AT89C51RC-24PU`（C613530）。2 页、8 个分块、57 个网络标签、1 条块内短线、33 个电源/地标志。
 
-它仍不是可直接投产的完整原理图：`U1` 缺失导致 MCU 侧网络端点为端口占位；ERC 有 29 条真实 warning（端口锚点、通用符号、未使用引脚），没有 error/fatal；手工编辑和完整 ERC/DRC/Gerber 是下一阶段。
+它仍不是可直接投产的完整原理图：密集引脚处的网络标签还有文字重叠；块内直连目前只成功 1 条，其余因碰撞规划回退到标签；ERC 有 19 条真实 warning，没有 error/fatal；手工编辑和完整 ERC/DRC/Gerber 是下一阶段。
 
 库核对目前是**警告 + 询问**：缺料会显示候选/缺失并提示用户，但不会强行阻断流程。下一步把它升级为必须确认的阻塞门，并支持在 WebUI 里选择替代料或上传封装/引脚定义。
 
