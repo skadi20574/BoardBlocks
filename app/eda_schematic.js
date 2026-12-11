@@ -363,6 +363,9 @@ function scoreRow(c, kind, row) {
 
   const compatible = kindCompatible(kind, row);
   if (!compatible) return { score: -9999, reason: 'category mismatch' };
+  // MCU must be the exact requested MPN (or a user-selected exact MPN).
+  // Do not auto-substitute AT89C51-24PC / RC variants before confirmation.
+  if (kind === 'mcu' && matchKind !== 'exact') return { score: -9999, reason: 'mcu requires exact MPN user confirmation' };
   score += 30;
   if (kind === 'led') {
     const wantedColor = /红|red|绿|green|蓝|blue|白|white|黄|yellow/i.test(low(c.mpn) + ' ' + low(c.category));

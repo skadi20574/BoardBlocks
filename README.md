@@ -40,8 +40,8 @@ python run.py
 - **真实嘉立创 EDA 专业版原理图**：`eda_schematic.svg` + `eda_schematic_p2.svg` + `eda_erc.json` + `eda_manifest.json`
   - 数据驱动：只读取 `design.components` / `design.nets`，无固定 ref、固定型号、固定坐标表；匹配失败进入 `missing`，不做错误替换
   - 真实 EDA 专业版校验：`JLCEDA Pro 4.1.126`，`endpoint=JLCEDAPro...`；标准版会被拒绝
-  - 半离线/在线库下：29 个 BOM 器件**全部放置**；`AT89C51-24PU` 经模糊分页检索命中 `AT89C51RC-24PU`（C613530）
-  - 2 页、8 个分块、57 个网络标签、1 条本地短线、33 个电源/地标志
+  - 半离线/在线库下：29 个 BOM 器件中 28 个放置；`U1 AT89C51-24PU` 不自动替换，选型阶段给出 `AT89C51RC-24PU`（C613530）候选，等待用户确认或上传
+  - 2 页、8 个分块、38 个网络标签、1 条本地短线、29 个电源/地标志
   - 分块：MCU/CLOCK/RESET、POWER、RTC/CLOCK、OUTPUT、DISPLAY、TEST POINTS、INPUT、INTERFACE/DEBUG
   - 验证：分块框重叠 0、器件重叠 0、裁切 0、重复共线段 0；真实 ERC 19 条 warning（0 error/fatal）
   - 复杂/跨块网络用真实**网络标签**（`SCH_PrimitiveAttribute.createNetLabel`），块内两引脚网络尝试短线
@@ -80,9 +80,9 @@ python run.py
 
 ## 当前边界
 
-现在已有一张**真实由嘉立创 EDA 专业版生成并导出的两页原理图**：29 个 BOM 器件全部放置；当前 EDA 为半离线模式，在线库可检索到 `AT89C51RC-24PU`（C613530）。2 页、8 个分块、57 个网络标签、1 条块内短线、33 个电源/地标志。
+现在已有一张**真实由嘉立创 EDA 专业版生成并导出的两页原理图**：29 个 BOM 器件中放置 28 个；当前 EDA 为半离线模式，在线库可检索到 `AT89C51RC-24PU`（C613530），但系统不会在未确认时自动替换 MCU。2 页、8 个分块、38 个网络标签、1 条块内短线、29 个电源/地标志。
 
-它仍不是可直接投产的完整原理图：密集引脚处的网络标签还有文字重叠；块内直连目前只成功 1 条，其余因碰撞规划回退到标签；ERC 有 19 条真实 warning，没有 error/fatal；手工编辑和完整 ERC/DRC/Gerber 是下一阶段。
+它仍不是可直接投产的完整原理图：密集引脚处的网络标签还有文字重叠；块内直连目前只成功 1 条，其余因碰撞规划回退到标签；ERC 有真实 warning，没有 error/fatal；MCU 替代确认/上传 UI、手工编辑和完整 ERC/DRC/Gerber 是下一阶段。
 
 库核对目前是**警告 + 询问**：缺料会显示候选/缺失并提示用户，但不会强行阻断流程。下一步把它升级为必须确认的阻塞门，并支持在 WebUI 里选择替代料或上传封装/引脚定义。
 
