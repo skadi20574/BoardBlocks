@@ -1123,14 +1123,15 @@ async function createWireSafe(segs) {
   throw lastErr || new Error('wire failed');
 }
 async function portAt(pin, net, side, pageIndex) {
-  const info = { net, x: pin.x, y: pin.y, rotation: pinRotation(side) };
+  const info = { net, x: pin.x, y: pin.y };
   try {
     await ensurePage(pageIndex);
-    await eda.sch_PrimitiveComponent.createNetPort('BI', net, pin.x, pin.y, info.rotation, false);
+    // Use a real schematic NET LABEL (not a hierarchical net port).
+    await eda.sch_PrimitiveAttribute.createNetLabel(pin.x, pin.y, net);
     const list = netPointsByPage.get(pageIndex);
     if (list) list.push({ x: pin.x, y: pin.y, net });
     return info;
-  } catch (e) { note('port failed: ' + net + ' @' + pin.x + ',' + pin.y + ' :: ' + e); return null; }
+  } catch (e) { note('net label failed: ' + net + ' @' + pin.x + ',' + pin.y + ' :: ' + e); return null; }
 }
 const ports = [];
 const powerFlags = [];
@@ -1292,7 +1293,7 @@ return {
   pages: pageResults.map((pr) => ({
     name: pr.name, pageUuid: pr.uuid, count: pr.components.length,
     ports: ports.filter((p) => p.page === pr.index).length,
-    powerFlags: powerFlags.filter((p) => p.page === pr.index).length,
+    labels: ports.filter((p) => p.page === pr.index).length,
     wires: wires.filter((w) => w.page === pr.index).length,
     blocks: pr.blocks.map((b) => ({ key: b.key, title: b.title, left: r1(b.left), top: r1(b.top), width: r1(b.width), height: r1(b.height), refs: b.components.filter((c) => !c.failed).map((c) => c.ref) })),
     components: pr.components.map((c) => ({ ref: c.ref, match: c.libName, supplierId: c.supplierId, block: c.blockKey, bbox: c.bbox || null })),
@@ -1302,6 +1303,7 @@ return {
   totalComponents: BOM.length,
   bomQtyTotal: BOM.reduce((a, c) => a + Number(c.qty || 1), 0),
   ports: ports.length,
+  labels: ports.length,
   powerFlags: powerFlags.length,
   wires: wires.length,
   missing,

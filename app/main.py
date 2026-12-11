@@ -397,7 +397,7 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
                         "content": (
                             f"嘉立创 EDA 已生成真实原理图：{eda_result.get('placed_count', 0)}/"
                             f"{eda_result.get('total_components', 0)} 个 BOM 器件，"
-                            f"{len(pages)} 页，{eda_result.get('ports', 0)} 个网络端口。"
+                            f"{len(pages)} 页，{eda_result.get('labels', eda_result.get('ports', 0))} 个网络标签。"
                             + (f"库中未找到：{', '.join(str(m.get('ref')) for m in missing[:8])}。" if missing else "")
                             + f" EDA ERC 返回 {len(eda_result.get('erc') or [])} 条；见 eda_schematic*.svg / eda_manifest.json。"
                         ),

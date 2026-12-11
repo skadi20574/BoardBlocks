@@ -116,9 +116,10 @@ def _terms(mpn: str, lcsc: str) -> list[str]:
     return out[:4]
 
 
-def _normalize(rows: list[dict[str, Any]], mpn: str, lcsc: str) -> dict[str, Any]:
+def _normalize(rows: list[dict[str, Any]], mpn: str, lcsc: str, package: str = "") -> dict[str, Any]:
     target = (mpn or "").lower()
     family = _family(mpn)
+    target_pkg = (package or "").upper().replace("PDIP", "DIP")
     numeric = re.search(r"\d{3,}", mpn or "")
     exact = []
     alternatives = []
@@ -135,6 +136,15 @@ def _normalize(rows: list[dict[str, Any]], mpn: str, lcsc: str) -> dict[str, Any
             seen.add(key)
             exact.append(row)
         elif family and family in name.upper():
+            seen.add(key)
+            alternatives.append(row)
+        elif (
+            target_pkg
+            and target_pkg.split("_")[0] in package.upper().replace("PDIP", "DIP")
+            and "89" in name.upper()
+        ):
+            # Same package + 8051-family token; this catches AT89C51RC / STC89C51RC
+            # without forcing a specific replacement model.
             seen.add(key)
             alternatives.append(row)
         elif (
@@ -191,7 +201,7 @@ def check_parts(parts: list[dict[str, Any]]) -> dict[str, Any]:
                     if not data.get("ok"):
                         errors.append((data.get("error") or {}).get("code", "QUERY_FAILED"))
                         continue
-                    term_result = _normalize(data.get("value") or [], mpn, lcsc)
+                    term_result = _normalize(data.get("value") or [], mpn, lcsc, str(part.get("package") or ""))
                     cache[key] = {"at": time.time(), "result": term_result}
                     _save_cache(cache)
                 if term_result.get("status") == "found":
@@ -201,7 +211,7 @@ def check_parts(parts: list[dict[str, Any]]) -> dict[str, Any]:
                     all_rows.extend(term_result["alternatives"])
             if result is None:
                 if all_rows:
-                    result = _normalize(all_rows, mpn, lcsc)
+                    result = _normalize(all_rows, mpn, lcsc, str(part.get("package") or ""))
                 else:
                     result = {
                         "status": "error" if errors and not mpn else "missing",

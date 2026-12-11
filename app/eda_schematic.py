@@ -198,6 +198,7 @@ def _build_manifest(
             "pages": len(pages),
             "blocks": sum(len(p.get("blocks") or []) for p in pages),
             "ports": value.get("ports"),
+            "labels": value.get("labels", value.get("ports")),
             "power_flags": value.get("powerFlags"),
             "wires": value.get("wires"),
             "wires_readback": validation.get("wiresReadback"),
@@ -210,6 +211,7 @@ def _build_manifest(
                 "page_uuid": p.get("pageUuid"),
                 "count": p.get("count"),
                 "ports": p.get("ports"),
+                "labels": p.get("labels", p.get("ports")),
                 "power_flags": p.get("powerFlags"),
                 "wires": p.get("wires"),
                 "blocks": p.get("blocks"),
@@ -262,6 +264,18 @@ def build(project_id: str, spec: dict[str, Any]) -> dict[str, Any]:
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(FIXTURE, dst)
     project = dst / "blink.eprj3"
+    # The fixture carries the old demo name in its title block. Rename the
+    # copied project metadata before opening it; this is not a device/ref rule.
+    try:
+        meta_doc = json.loads(project.read_text(encoding="utf-8"))
+        meta_doc["name"] = str(spec.get("mcu", {}).get("part") or project_id)
+        for sch in (meta_doc.get("profile", {}).get("schematics", {}) or {}).values():
+            sch["name"] = "BoardBlocks"
+        for sheet in (meta_doc.get("profile", {}).get("sheets", {}) or {}).values():
+            sheet["title"] = "P1"
+        project.write_text(json.dumps(meta_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
     opened = _run(["open", "--path", str(project).replace("\\", "/"), "--headless", "true"], timeout=90)
     if not opened.get("ok"):
         return {"ok": False, "error": "EDA_OPEN_FAILED", "detail": opened.get("error"), "eda": pro}
@@ -319,6 +333,7 @@ def build(project_id: str, spec: dict[str, Any]) -> dict[str, Any]:
                 "components": page.get("components") or [],
                 "count": page.get("count", len(page.get("components") or [])),
                 "ports": page.get("ports", 0),
+                "labels": page.get("labels", page.get("ports", 0)),
                 "power_flags": page.get("powerFlags", 0),
                 "wires": page.get("wires", 0),
                 "blocks": page.get("blocks") or [],
@@ -349,6 +364,7 @@ def build(project_id: str, spec: dict[str, Any]) -> dict[str, Any]:
         "net_conflicts": value.get("netConflicts") or [],
         "failed_routes": value.get("failedRoutes") or [],
         "ports": value.get("ports", 0),
+        "labels": value.get("labels", value.get("ports", 0)),
         "power_flags": value.get("powerFlags", 0),
         "wires": value.get("wires", 0),
         "erc": erc_all,
