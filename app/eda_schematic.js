@@ -1145,18 +1145,14 @@ for (const net of resolvedNets) {
     for (const p of net.pins) {
       const side = pinSide(p.component, p.pin);
       const dir = side === 'left' ? [-1, 0] : side === 'right' ? [1, 0] : side === 'top' ? [0, 1] : [0, -1];
-      const ex = p.pin.x + dir[0] * WIRE_STUB;
-      const ey = p.pin.y + dir[1] * WIRE_STUB;
       try {
         await ensurePage(p.page);
-        const stubSeg = { net: name, x1: p.pin.x, y1: p.pin.y, x2: ex, y2: ey, page: p.page };
-        const stub = await createWireSafe([stubSeg]);
-        wires.push({ net: name, page: p.page, kind: 'power-stub', line: [[p.pin.x, p.pin.y, ex, ey]], id: stub && stub.getState_PrimitiveId() });
-        commitSegments([stubSeg]);
-        await eda.sch_PrimitiveComponent.createNetFlag(net.ground ? 'Ground' : 'Power', name, ex, ey, 0, false);
+        // Put the power symbol directly on the pin: no stub wire means no
+        // overlapping collinear segments with adjacent signal labels.
+        await eda.sch_PrimitiveComponent.createNetFlag(net.ground ? 'Ground' : 'Power', name, p.pin.x, p.pin.y, 0, false);
         const np = netPointsByPage.get(p.page);
-        if (np) { np.push({ x: p.pin.x, y: p.pin.y, net: name }); np.push({ x: ex, y: ey, net: name }); }
-        powerFlags.push({ net: name, page: p.page, x: ex, y: ey, ref: p.ref, pin: p.pin.number });
+        if (np) np.push({ x: p.pin.x, y: p.pin.y, net: name });
+        powerFlags.push({ net: name, page: p.page, x: p.pin.x, y: p.pin.y, ref: p.ref, pin: p.pin.number });
       } catch (e) { note('power flag failed: ' + name + ' :: ' + e); }
     }
     continue;
@@ -1165,10 +1161,10 @@ for (const net of resolvedNets) {
   // Short local connection only when the whole net is two pins in one block;
   // everything else uses named net ports, which keeps long/cross-block routing
   // readable and avoids stacking wires on top of each other.
-  if (net.pins.length === 2 && net.pins[0].page === net.pins[1].page && net.pins[0].block === net.pins[1].block) {
-    const ok = await tryDirectWire(net.pins[0], net.pins[1], name);
-    if (ok) continue;
-  }
+  // Signal connectivity is expressed with real net labels. Direct local wires
+  // are deliberately not used: adjacent pins can otherwise produce collinear
+  // overlapping segments between different nets. Labels are the safer,
+  // readable representation and avoid the line-duplication failure mode.
   for (const p of net.pins) {
     const info = await portAt(p.pin, name, pinSide(p.component, p.pin), p.page);
     if (info) ports.push({ net: name, page: p.page, ref: p.ref, pin: p.pin.number });
