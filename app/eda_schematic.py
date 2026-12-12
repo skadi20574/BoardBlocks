@@ -425,6 +425,94 @@ def preflight_netlist(spec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def testpoint_pin_report(spec: dict[str, Any], placement: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """Verify every placed test point exposes all design pins of that ref.
+
+    A 2-pin test point (signal + GND) must not be received by a 1-pin test-pad
+    symbol: the missing pin would silently turn into ``UNRESOLVED_PINS``.  The
+    requirement comes from the distinct ``REF.PIN`` references in the netlist
+    (or a declared ``pin_count`` when that is larger), never from a fixed part
+    table.  The JS matcher enforces the same rule before placement; this report
+    is the independent readback guard.
+    """
+    hints = (
+        "测试点", "测试环", "测试针", "test point", "testpoint", "test pad",
+        "test-point", "test_th", "test-th", "testring", "test-ring", "焊盘",
+    )
+    design = spec.get("design") or {}
+    components = [c for c in (design.get("components") or []) if isinstance(c, dict)]
+    referenced: dict[str, set[str]] = {}
+    for net in design.get("nets") or []:
+        if not isinstance(net, dict):
+            continue
+        for raw in net.get("pins") or []:
+            text = str(raw or "").strip()
+            ref, sep, pin = text.rpartition(".")
+            if sep and ref.strip() and pin.strip():
+                referenced.setdefault(ref.strip(), set()).add(pin.strip())
+
+    testpoints: set[str] = set()
+    declared: dict[str, int] = {}
+    for comp in components:
+        ref = str(comp.get("ref") or "").strip()
+        if not ref:
+            continue
+        if comp.get("pin_count") is not None:
+            try:
+                declared[ref] = max(0, int(comp.get("pin_count") or 0))
+            except (TypeError, ValueError):
+                declared[ref] = 0
+        text = " ".join(
+            str(comp.get(k) or "") for k in ("category", "mpn", "value", "package")
+        ).lower()
+        if any(hint in text for hint in hints):
+            testpoints.add(ref)
+
+    matched: dict[str, int] = {}
+    for item in placement or []:
+        if not isinstance(item, dict):
+            continue
+        ref = str(item.get("bom_ref") or item.get("ref") or "").strip()
+        if not ref:
+            continue
+        kind = str(item.get("kind") or "").lower()
+        if kind == "testpoint":
+            testpoints.add(ref)
+        if ref in testpoints or kind == "testpoint":
+            matched[ref] = max(matched.get(ref, 0), len(item.get("pins") or []))
+
+    rows: list[dict[str, Any]] = []
+    missing: list[dict[str, Any]] = []
+    for ref in sorted(testpoints):
+        required = max(len(referenced.get(ref, set())), declared.get(ref, 0))
+        got = matched.get(ref)
+        ok = got is not None and got >= required
+        row = {"ref": ref, "required_pins": required, "matched_pins": got, "ok": ok}
+        rows.append(row)
+        if not ok:
+            missing.append(
+                {
+                    **row,
+                    "reason": (
+                        f"MISSING_TESTPOINT_SYMBOL: {ref} references {required} pin(s) but the "
+                        f"matched test-point symbol exposes {got if got is not None else 0}"
+                    ),
+                }
+            )
+    ok = not missing
+    return {
+        "schema": "boardblocks/eda-testpoint-pins/v1",
+        "ok": ok,
+        "error": None if ok else "MISSING_TESTPOINT_SYMBOL",
+        "testpoints": rows,
+        "missing": missing,
+        "note": (
+            "A test-point symbol must expose every REF.PIN used by the design; a 1-pin pad "
+            "is never accepted for a 2-pin (signal + GND) test point."
+        ),
+    }
+
+
 def _rect_box(item: dict[str, Any]) -> dict[str, float]:
     left = float(item.get("left") or 0)
     top = float(item.get("top") or 0)
@@ -449,6 +537,112 @@ def _boxes_overlap(a: dict[str, float], b: dict[str, float], pad: float = 0.5) -
         and a["minY"] < b["maxY"] - pad
         and a["maxY"] > b["minY"] + pad
     )
+
+
+def frame_title_report(value: dict[str, Any], pages: list[dict[str, Any]]) -> dict[str, Any]:
+    """Verify every block title's real text bbox is inside its own frame.
+
+    The JavaScript generator creates the title, reads its BBox back from the
+    EDA and records it.  This check is independent: it rebuilds the frame box
+    from the frame plan / rectangle readback, requires a visible padding around
+    the title, enforces the allowed font range and rejects a title that touches
+    a component, label or flag of the same block.
+    """
+    title_font_min = 10
+    title_font_max = 12
+    min_pad = 1.5
+    titles = value.get("frameTitles") or []
+    rects = value.get("frameRects") or []
+    plan = value.get("framePlan") or []
+    containment = value.get("frameContainment") or []
+    rows: list[dict[str, Any]] = []
+    missing: list[dict[str, Any]] = []
+    outside: list[dict[str, Any]] = []
+    overlaps: list[dict[str, Any]] = []
+    font_problems: list[dict[str, Any]] = []
+    for page in pages:
+        name = str(page.get("name") or "")
+        page_titles = [t for t in titles if isinstance(t, dict) and str(t.get("page") or "") == name]
+        page_rects = [r for r in rects if isinstance(r, dict) and str(r.get("page") or "") == name and not r.get("missing")]
+        page_plan = [r for r in plan if isinstance(r, dict) and str(r.get("page") or "") == name]
+        for block in (page.get("blocks") or []):
+            key = str(block.get("key") or "")
+            rec = next((t for t in page_titles if str(t.get("key") or "") == key), None)
+            frame = next((r for r in page_rects if str(r.get("key") or "") == key), None)
+            if not frame:
+                frame = next((r for r in page_plan if str(r.get("key") or "") == key), None)
+            item: dict[str, Any] = {
+                "page": name,
+                "key": key,
+                "text": (rec or {}).get("text") or block.get("title"),
+                "font": (rec or {}).get("font"),
+                "bbox": (rec or {}).get("bbox"),
+                "inside": False,
+                "overlaps": [],
+                "font_ok": False,
+                "ok": False,
+            }
+            if rec is None:
+                missing.append({"page": name, "key": key})
+                rows.append(item)
+                continue
+            bbox = rec.get("bbox")
+            if not isinstance(bbox, dict) or not all(k in bbox for k in ("minX", "minY", "maxX", "maxY")):
+                missing.append({"page": name, "key": key, "reason": "title has no measured bbox"})
+                rows.append(item)
+                continue
+            if not frame:
+                outside.append({"page": name, "key": key, "reason": "no frame geometry", "bbox": bbox})
+                rows.append(item)
+                continue
+            frame_box = _rect_box(frame)
+            item["inside"] = _box_inside(bbox, frame_box, 0) and all(
+                (
+                    bbox["minX"] >= frame_box["minX"] + min_pad,
+                    bbox["maxX"] <= frame_box["maxX"] - min_pad,
+                    bbox["minY"] >= frame_box["minY"] + min_pad,
+                    bbox["maxY"] <= frame_box["maxY"] - min_pad,
+                )
+            )
+            touch = []
+            for other in containment:
+                if not isinstance(other, dict):
+                    continue
+                if str(other.get("page") or "") != name or str(other.get("block") or "") != key:
+                    continue
+                ob = other.get("bbox")
+                if isinstance(ob, dict) and _boxes_overlap(bbox, ob, 1.0):
+                    touch.append({"kind": other.get("kind"), "ref": other.get("ref"), "net": other.get("net")})
+            item["overlaps"] = touch
+            font = rec.get("font")
+            item["font_ok"] = isinstance(font, (int, float)) and title_font_min <= float(font) <= title_font_max
+            item["ok"] = bool(item["inside"]) and not touch and bool(item["font_ok"])
+            if not item["inside"]:
+                outside.append({"page": name, "key": key, "bbox": bbox, "frame": frame_box})
+            if touch:
+                overlaps.append({"page": name, "key": key, "overlaps": touch})
+            if not item["font_ok"]:
+                font_problems.append({"page": name, "key": key, "font": font})
+            rows.append(item)
+    ok = bool(rows) and not missing and not outside and not overlaps and not font_problems
+    return {
+        "schema": "boardblocks/eda-frame-titles/v1",
+        "ok": ok,
+        "count": len(rows),
+        "titles": rows,
+        "missing": missing,
+        "outside": outside,
+        "overlaps": overlaps,
+        "font_problems": font_problems,
+        "font_range": [title_font_min, title_font_max],
+        "min_padding": min_pad,
+        "error": None if ok else "TITLE_OUTSIDE_FRAME",
+        "detail": (
+            "Block titles are read back with sch_Primitive.getPrimitivesBBox() and "
+            "must sit inside their frame with padding, in the allowed font range, "
+            "without touching a component / label / flag."
+        ),
+    }
 
 
 def frame_readback_report(value: dict[str, Any], pages: list[dict[str, Any]]) -> dict[str, Any]:
@@ -605,6 +799,80 @@ def title_readback_report(value: dict[str, Any], pages: list[dict[str, Any]], me
     }
 
 
+def label_placement_report(value: dict[str, Any]) -> dict[str, Any]:
+    """Report net labels that are still parked on a pin.
+
+    ``labels_at_pin`` must reach zero: a label anchored exactly on a pin has no
+    stub and reads as if the pin itself is the net name.  The JS planner emits
+    one ``labelPlan`` row per label with the chosen outward distance; when the
+    row is missing the aggregate ``connectivity.labelsByBlock`` counts are used
+    so a plan without the detail can never silently look clean.
+    """
+    plan = value.get("labelPlan")
+    connectivity = value.get("connectivity") or {}
+    conflicts = connectivity.get("labelConflicts") or []
+    rows: list[dict[str, Any]] = []
+    if isinstance(plan, list) and plan:
+        for item in plan:
+            if not isinstance(item, dict):
+                continue
+            dist = item.get("dist")
+            overlap = bool(item.get("overlap"))
+            at_pin = bool(item.get("at_pin")) or overlap or not dist
+            rows.append(
+                {
+                    "net": item.get("net"),
+                    "ref": item.get("ref"),
+                    "pin": item.get("pin"),
+                    "block": item.get("block"),
+                    "page": item.get("page"),
+                    "side": item.get("side"),
+                    "rotation": item.get("rotation"),
+                    "dist": dist,
+                    "at_pin": at_pin,
+                }
+            )
+        source = "labelPlan"
+    else:
+        for block in connectivity.get("labelsByBlock") or []:
+            if not isinstance(block, dict):
+                continue
+            count = int(block.get("labels") or 0)
+            at_pin = int(block.get("labels_at_pin") or 0)
+            for index in range(count):
+                rows.append(
+                    {
+                        "net": None,
+                        "ref": None,
+                        "pin": None,
+                        "block": block.get("block"),
+                        "page": None,
+                        "side": None,
+                        "rotation": None,
+                        "dist": 0 if index < at_pin else None,
+                        "at_pin": index < at_pin,
+                    }
+                )
+        source = "labelsByBlock"
+    at_pin = [row for row in rows if row["at_pin"]]
+    distances = [row["dist"] for row in rows if isinstance(row.get("dist"), (int, float)) and row["dist"]]
+    return {
+        "schema": "boardblocks/eda-label-placement/v1",
+        "ok": not at_pin and not conflicts,
+        "source": source,
+        "labels": len(rows),
+        "at_pin_count": len(at_pin),
+        "at_pin": at_pin,
+        "conflicts": conflicts,
+        "min_distance": min(distances) if distances else None,
+        "by_block": connectivity.get("labelsByBlock") or [],
+        "note": (
+            "Every net label must sit at least one grid step away from its pin on a wire stub; "
+            "a label parked on the pin is reported here instead of being hidden."
+        ),
+    }
+
+
 def _build_manifest(
     pro: dict[str, Any],
     project: Path,
@@ -613,9 +881,12 @@ def _build_manifest(
     erc: list[dict[str, Any]],
     meta: dict[str, Any],
     frame_report: dict[str, Any] | None = None,
+    frame_titles: dict[str, Any] | None = None,
     title_report: dict[str, Any] | None = None,
     preflight: dict[str, Any] | None = None,
     electrical_pass: bool | None = None,
+    testpoint_pins: dict[str, Any] | None = None,
+    label_placement: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     by_rule: dict[str, int] = {}
     by_type: dict[str, int] = {}
@@ -659,8 +930,16 @@ def _build_manifest(
         "frames_readback": frame_count,
         "frame_missing": frame_missing,
         "unframed_objects": unframed,
+        "titles_readback": len((frame_titles or {}).get("titles") or []),
+        "titles_ok": bool((frame_titles or {}).get("ok")) if frame_titles else None,
+        "title_fonts": sorted({
+            float(t.get("font")) for t in ((frame_titles or {}).get("titles") or [])
+            if isinstance(t, dict) and isinstance(t.get("font"), (int, float))
+        }),
         "label_min_distance": (connectivity.get("labelMinDistance") if connectivity.get("labelMinDistance") is not None else None),
         "labels_at_pin": connectivity.get("labelsAtPin"),
+        "testpoint_pins_ok": bool(testpoint_pins.get("ok")) if testpoint_pins else None,
+        "label_placement_ok": bool(label_placement.get("ok")) if label_placement else None,
         "title_readback_ok": bool((title_report or {}).get("ok")) if title_report else None,
         "electrical_pass": bool(electrical_pass) if electrical_pass is not None else None,
     }
@@ -707,8 +986,11 @@ def _build_manifest(
         "frames": frames,
         "frame_plan": value.get("framePlan") or [],
         "frame_validation": frame_report or value.get("frameValidation") or {},
+        "frame_titles": frame_titles or {},
         "title_blocks": title_report or {},
         "preflight": preflight or {},
+        "testpoint_pins": testpoint_pins or {},
+        "label_placement": label_placement or {},
         "electrical_pass": bool(electrical_pass) if electrical_pass is not None else bool(value.get("netCheck", {}).get("pass")),
         "components": value.get("placement") or [],
         "missing": value.get("missing") or [],
@@ -729,6 +1011,7 @@ def _build_manifest(
             "pin_mismatch": validation.get("pinMismatch") or [],
             "net_check": net_check,
             "frame_readback": frame_report or value.get("frameValidation") or {},
+            "frame_titles": frame_titles or {},
             "title_block_readback": title_report or {},
         },
         "connectivity": {
@@ -957,17 +1240,30 @@ def build(
     erc_all = [item for page in pages for item in (page.get("erc") or [])]
     frame_report = frame_readback_report(value, cleaned)
     title_report = title_readback_report(value, cleaned, meta)
+    frame_titles = frame_title_report(value, cleaned)
     (dst / "eda_frame_readback.json").write_text(
         json.dumps(frame_report, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (dst / "eda_frame_titles.json").write_text(
+        json.dumps(frame_titles, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     (dst / "eda_title_readback.json").write_text(
         json.dumps(title_report, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     net_check = value.get("netCheck") or {}
     net_conflicts = value.get("netConflicts") or []
+    unresolved_pins = value.get("unresolved") or []
+    testpoint_pins = testpoint_pin_report(spec, value.get("placement") or [])
+    (dst / "eda_testpoint_pins.json").write_text(
+        json.dumps(testpoint_pins, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    label_placement = label_placement_report(value)
+    (dst / "eda_label_placement.json").write_text(
+        json.dumps(label_placement, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
     erc_summary = value.get("ercSummary") or {}
     erc_errors = int(erc_summary.get("error") or 0) + int(erc_summary.get("fatal") or 0)
-    electrical_pass = bool(net_check.get("pass")) and erc_errors == 0 and not net_conflicts
+    electrical_pass = bool(net_check.get("pass")) and erc_errors == 0 and not net_conflicts and not unresolved_pins
     manifest = _build_manifest(
         pro,
         project,
@@ -976,9 +1272,12 @@ def build(
         erc_all,
         meta,
         frame_report=frame_report,
+        frame_titles=frame_titles,
         title_report=title_report,
         preflight=preflight,
         electrical_pass=electrical_pass,
+        testpoint_pins=testpoint_pins,
+        label_placement=label_placement,
     )
     (dst / "eda_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -1015,9 +1314,12 @@ def build(
         "erc3": cleaned[2].get("erc") if len(cleaned) > 2 else None,
         "validation": value.get("validation") or {},
         "frame_validation": frame_report,
+        "frame_titles": frame_titles,
         "title_blocks": title_report,
         "net_check": net_check,
         "erc_summary": erc_summary,
+        "testpoint_pins": testpoint_pins,
+        "label_placement": label_placement,
         "no_connect": value.get("noConnect") or [],
         "units": value.get("units") or [],
         "frames": value.get("frameRects") or [],
@@ -1043,12 +1345,42 @@ def build(
                 "the block plan; a creation return value is not accepted as proof."
             ),
         }
+    if not frame_titles["ok"]:
+        return {
+            **base,
+            "ok": False,
+            "error": "TITLE_OUTSIDE_FRAME",
+            "detail": (
+                "A block title's measured text BBox is outside its frame, touches "
+                "the frame border / block content, or uses an out-of-range font."
+            ),
+        }
     if not title_report["ok"]:
         return {
             **base,
             "ok": False,
             "error": "TITLE_BLOCK_UNRESOLVED",
             "detail": "The title block still shows a default schematic name.",
+        }
+    if not testpoint_pins["ok"]:
+        return {
+            **base,
+            "ok": False,
+            "error": "MISSING_TESTPOINT_SYMBOL",
+            "detail": (
+                "A test point references more pins than the matched library symbol exposes; "
+                "a 1-pin test pad must not receive a 2-pin (signal + GND) test point."
+            ),
+        }
+    if unresolved_pins:
+        return {
+            **base,
+            "ok": False,
+            "error": "UNRESOLVED_PINS",
+            "detail": (
+                "One or more design pins do not exist on the matched library symbol; "
+                "the build cannot claim electrical pass."
+            ),
         }
     net_blocked = (not net_check.get("pass")) and not (allow_conflicts and net_conflicts)
     if net_blocked:

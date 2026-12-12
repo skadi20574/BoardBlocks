@@ -21,15 +21,28 @@ const AREA_T = MARGIN;
 const AREA_R = PAGE_W - MARGIN;
 const AREA_B = PAGE_H - TITLE_RESERVE;
 const BLOCK_GAP = 30;
-const BLOCK_PAD = 20;
-const BLOCK_TITLE_H = 30;
 const GRID = 10;
 const EPS = 0.6;
 const ESCAPE = 10;
-const LABEL_FONT = 9;
+
+// Text sizes are in schematic units (100 = 1 inch).  The EDA's default net
+// label is 8 units; block titles used to be 18 which made them overflow their
+// frame.  A title now renders at 11 units with a measured bbox, and the frame
+// reserves the band above the component content for it.
+const LABEL_FONT = 8;
 const LABEL_PITCH = 18;
 const LABEL_GAP = 30;      // pin escape to the label lane
 const LABEL_MARGIN = 10;   // page margin for labels
+const TITLE_FONT = 11;
+const TITLE_FONT_MIN = 10;
+const TITLE_FONT_MAX = 12;
+const TITLE_PAD_X = 10;
+const TITLE_PAD_TOP = 6;
+const TITLE_PAD_BOTTOM = 6;
+const TITLE_BAND = TITLE_FONT + TITLE_PAD_TOP + TITLE_PAD_BOTTOM; // in-frame title reserve
+const BLOCK_PAD_X = 14;
+const BLOCK_PAD_Y = 10;
+const TITLE_MIN_PAD = 2;   // title bbox must keep this gap from the frame border
 
 const log = [];
 function note(msg) { log.push(String(msg)); }
@@ -532,6 +545,44 @@ function rankMcuCandidates(c, rows) {
   return out.slice(0, 8);
 }
 
+function pinTokenCovered(pins, token) {
+  const t = String(token == null ? '' : token);
+  const tn = norm(t);
+  const polarity = tn === 'c' ? ['k', 'cathode'] : tn === 'k' ? ['c', 'cathode'] : [];
+  return (pins || []).some((p) => String(p.pinNumber || '') === t
+    || norm(p.pinName) === tn
+    || (polarity.length && polarity.includes(norm(p.pinName))));
+}
+
+// How many pins a symbol must actually expose for this component.  A part is
+// allowed to declare pin_count; otherwise the number of distinct referenced
+// design pins decides.  Used by the test-point match so a 2-pin net can never
+// be received by a 1-pin test pad (that used to surface as UNRESOLVED_PINS).
+function requiredPinCount(tokens, declared) {
+  const distinct = [...new Set((tokens || []).map((t) => String(t == null ? '' : t).trim()).filter(Boolean))];
+  return Math.max(Number(declared || 0) || 0, distinct.length);
+}
+
+// Pick the smallest symbol that still carries every referenced pin.  Rank:
+// token coverage, then the closest pin count at/above the requirement, then the
+// normal match score.  Returns -1 when no candidate has enough pins, which the
+// caller must report as MISSING_TESTPOINT_SYMBOL instead of silently using a
+// symbol that is missing pins.
+function chooseTestpointSymbol(options, required) {
+  const need = Number(required || 0) || 0;
+  const fits = (options || []).filter((o) => o && Array.isArray(o.pins) && o.pins.length >= need);
+  if (!fits.length) return -1;
+  fits.sort((a, b) => {
+    const ca = a.covered === true ? 1 : 0;
+    const cb = b.covered === true ? 1 : 0;
+    if (ca !== cb) return cb - ca;
+    if (a.pins.length !== b.pins.length) return a.pins.length - b.pins.length;
+    if ((b.score || 0) !== (a.score || 0)) return (b.score || 0) - (a.score || 0);
+    return (a.index || 0) - (b.index || 0);
+  });
+  return fits[0].index;
+}
+
 async function findMatch(c, sysUuid) {
   const kind = kindOf(c);
   c.kind = kind;
@@ -571,6 +622,54 @@ async function findMatch(c, sysUuid) {
     if (s.score > -9000) scored.push({ row, kind, ...s });
   }
   scored.sort((a, b) => b.score - a.score || String(a.row.name).localeCompare(String(b.row.name)));
+  // Prefer a symbol that actually carries every pin referenced by the design.
+  // Connector/crystal category matches can otherwise pick a variant with some
+  // pins removed, which shows up later as UNRESOLVED_PINS / an open net.
+  const requiredTokens = (refPinTokens.get(c.ref) || []).map(String);
+  // Test points are the one category where a design pin count is a hard
+  // constraint: a 2-pin test point (signal + GND) must land on a 2-pin symbol,
+  // otherwise the GND pin silently becomes UNRESOLVED_PINS.  Search every
+  // accepted candidate (not just the top one) and prefer the smallest symbol
+  // that still exposes every referenced pin.
+  if (kind === 'testpoint' && requiredTokens.length) {
+    const need = requiredPinCount(requiredTokens, c.pin_count);
+    const options = [];
+    for (let i = 0; i < Math.min(scored.length, 80); i++) {
+      let geom = null;
+      try { geom = await symbolGeometry(scored[i].row); } catch (e) { geom = null; }
+      if (!geom || !Array.isArray(geom.pins)) continue;
+      options.push({
+        index: i,
+        pins: geom.pins,
+        covered: requiredTokens.every((t) => pinTokenCovered(geom.pins, t)),
+        score: scored[i].score,
+      });
+    }
+    const picked = chooseTestpointSymbol(options, need);
+    if (picked < 0) {
+      return {
+        kind, match: null,
+        error: 'MISSING_TESTPOINT_SYMBOL',
+        required_pins: need,
+        reason: 'MISSING_TESTPOINT_SYMBOL: the design uses ' + need + ' pin(s) on ' + String(c.ref || c.mpn || 'the test point')
+          + ' but no test-point symbol in the system library has at least ' + need + ' pin(s)',
+        candidates: options.slice(0, 5).map((o) => ({ name: scored[o.index].row.name, sid: scored[o.index].row.supplierId || '', pins: o.pins.length, score: scored[o.index].score })),
+        raw: candidates.slice(0, 12).map((r) => ({ name: r.name, fp: r.footprintName || '', kind: rowKind(r), sid: supplierIdOf(r) })),
+      };
+    }
+    if (picked > 0) { const [sel] = scored.splice(picked, 1); scored.unshift(sel); }
+  }
+  const coverageKinds = ['connector', 'battery', 'crystal'];
+  if (requiredTokens.length && coverageKinds.includes(kind)) {
+    for (let i = 0; i < Math.min(scored.length, 10); i++) {
+      let geom = null;
+      try { geom = await symbolGeometry(scored[i].row); } catch (e) { geom = null; }
+      if (geom && requiredTokens.every((t) => pinTokenCovered(geom.pins, t))) {
+        if (i > 0) { const [picked] = scored.splice(i, 1); scored.unshift(picked); }
+        break;
+      }
+    }
+  }
   if (meta.dry) note('MATCH ' + c.ref + ' kind=' + kind + ' raw=' + candidates.length + ' accepted=' + scored.length + ' top=' + scored.slice(0, 4).map((s) => s.row.name + ':' + s.score).join(' | '));
   const best = scored[0];
   const minScore = kind === 'testpoint' ? 30 : 40;
@@ -757,7 +856,8 @@ for (const c of BOM) {
     const pinHint = Number(c.pin_count || 0) || pinCountFromText(c.package || '');
     missing.push({
       ref: rec.ref, mpn: rec.mpn, category: rec.category, package: rec.package, kind: rec.kind,
-      pin_count: pinHint, reason: found.reason, candidates: found.candidates || [], pending: !!found.pending,
+      pin_count: pinHint, reason: found.reason, error: found.error || '',
+      candidates: found.candidates || [], pending: !!found.pending,
     });
     if (rec.kind === 'mcu' || found.pending) {
       pendingMcu = {
@@ -794,9 +894,13 @@ function geomPinForToken(c, token) {
   if (!c.geom || !Array.isArray(c.geom.pins)) return null;
   const t = String(token == null ? '' : token).trim();
   const tn = norm(t);
+  // Polarity aliases: diode symbols use either A/K or A/C (anode/cathode).
+  // This is a pin-name alias, not a ref/MPN table.
+  const polarity = tn === 'c' ? ['k', 'cathode'] : tn === 'k' ? ['c', 'cathode'] : [];
   return c.geom.pins.find((p) => String(p.pinNumber || '') === t)
     || c.geom.pins.find((p) => norm(p.pinName) === tn)
     || c.geom.pins.find((p) => norm(p.pinNumber) === tn)
+    || (polarity.length && c.geom.pins.find((p) => polarity.includes(norm(p.pinName))))
     || c.geom.pins.find((p) => norm(p.pinName).startsWith(tn) && tn.length >= 2)
     || null;
 }
@@ -886,7 +990,11 @@ for (const [name, pins] of netPins) {
       if (g) { owner = inst; gp = g; break; }
     }
     if (!owner) {
-      unresolved.push({ ref: p.ref, pin: p.pin, net: name, reason: 'pin not present on the matched symbol' });
+      const miss = missing.find((m) => String(m.ref) === String(p.ref) && m.error);
+      unresolved.push({
+        ref: p.ref, pin: p.pin, net: name,
+        reason: miss ? miss.error + ': ' + miss.reason : 'pin not present on the matched symbol',
+      });
       continue;
     }
     const leg = { ref: owner.designator, bomRef: owner.ref, pin: p.pin, geomPin: gp, net: name, component: owner };
@@ -988,7 +1096,21 @@ if (DRY) {
 const LABEL_H = 9;
 const LANE_FLAG = 24;
 const LANE_MIN = 12;
+// Conservative label box used for collision search.  The EDA renders net
+// labels at font 8; the box stays slightly larger so a label is never placed
+// where its glyphs would collide.
 function labelW(text) { return Math.max(12, Math.round(String(text == null ? '' : text).length * 5.0 + 5)); }
+function textWidthApprox(text, fontSize) {
+  // Conservative text width estimate used only to size a frame before the real
+  // text primitive exists.  ASCII glyphs render at roughly 0.62 * font size,
+  // CJK glyphs at roughly 1.0 * font size.
+  let units = 0;
+  for (const ch of String(text == null ? '' : text)) {
+    const cp = ch.codePointAt(0);
+    units += cp > 0x2e80 ? 1.0 : 0.62;
+  }
+  return units * Number(fontSize || 10);
+}
 function labelBox(x, y, text, rotation) {
   const w = labelW(text);
   const h = LABEL_H;
@@ -1194,7 +1316,7 @@ for (const b of activeBlocks) placeBlock(b);
 function gridIndex(v) { return Math.round(v / GRID); }
 function gridValue(i) { return i * GRID; }
 function cellKey(ix, iy) { return ix + ',' + iy; }
-function makeRouter(block) {
+function makeRouter(block, labelBoxes, stubSegs) {
   const comps = block.components.map((c) => ({
     ref: c.designator,
     body: { minX: c.bx, maxX: c.bx + c.w, minY: c.by, maxY: c.by + c.h },
@@ -1210,9 +1332,20 @@ function makeRouter(block) {
       all.push({ k, ref: c.designator, x: p.x, y: p.y });
     }
   }
-  const u = unionBoxes(block.components.map(bodyBox));
+  // Grid cells occupied by a planned net-label stub.  A wire on another net
+  // crossing such a cell would be a short, so the router must go around it.
+  const stubCells = new Set();
+  for (const s of (stubSegs || [])) {
+    const x0 = gridIndex(Math.min(s.x1, s.x2)), x1 = gridIndex(Math.max(s.x1, s.x2));
+    const y0 = gridIndex(Math.min(s.y1, s.y2)), y1 = gridIndex(Math.max(s.y1, s.y2));
+    for (let ix = x0; ix <= x1; ix++) for (let iy = y0; iy <= y1; iy++) stubCells.add(cellKey(ix, iy));
+  }
+  const boxes = block.components.map(bodyBox).concat(labelBoxes || []);
+  const u = unionBoxes(boxes);
   return {
     comps, pins, all,
+    labelBoxes: (labelBoxes || []).filter(Boolean),
+    stubCells,
     bounds: { minX: u.minX - 40, maxX: u.maxX + 40, minY: u.minY - 40, maxY: u.maxY + 40 },
     used: new Map(),
   };
@@ -1225,6 +1358,10 @@ function cellBlocked(r, ix, iy, netName, allowed) {
   for (const c of r.comps) {
     if (x > c.body.minX - 2 && x < c.body.maxX + 2 && y > c.body.minY - 2 && y < c.body.maxY + 2) return true;
   }
+  for (const lb of r.labelBoxes) {
+    if (x > lb.minX - 1 && x < lb.maxX + 1 && y > lb.minY - 1 && y < lb.maxY + 1) return true;
+  }
+  if (r.stubCells.has(k)) return true;
   const usedNet = r.used.get(k);
   if (usedNet && !allowed) return true;
   return false;
@@ -1249,11 +1386,16 @@ function pathHitsForeignPin(r, path, endpointKeys) {
   }
   return null;
 }
+// Wires must not squat in the label lanes: a route that runs along a pin row
+// leaves no room for the net labels (they used to fall back onto their pins).
+// The penalty is only a cost, never a hard block, so a dense block can still
+// route instead of failing every net.
+const LANE_ROUTE_PENALTY = 30;
 function lanePenalty(r, ix, iy) {
   const x = gridValue(ix), y = gridValue(iy);
   for (const c of r.comps) {
     if (x > c.lane.minX && x < c.lane.maxX && y > c.lane.minY && y < c.lane.maxY) {
-      if (!(x > c.body.minX && x < c.body.maxX && y > c.body.minY && y < c.body.maxY)) return 3;
+      if (!(x > c.body.minX && x < c.body.maxX && y > c.body.minY && y < c.body.maxY)) return LANE_ROUTE_PENALTY;
     }
   }
   return 0;
@@ -1354,92 +1496,78 @@ function markPath(r, pts) {
 }
 
 // ---------------------------------------------------------------------------
-// 15. Connectivity plan: direct wires first, net labels for the rest
+// 15. Connectivity plan, phase A: classify every signal net by block.
+//   A net stays inside one block  -> it may be wired directly.
+//   Otherwise (single leg, or spans blocks) -> it gets net labels.
+// The actual label planning happens *before* routing (phase B) so wires have
+// to route around the label lanes; the old "route first" order let a wire squat
+// in a pin's label lane and pushed every label back onto its pin.
 // ---------------------------------------------------------------------------
 const connectivityPlan = { directNets: [], localBranches: 0, failedRoutes: [], labelConflicts: [], wires: 0, labels: 0 };
 for (const b of activeBlocks) {
-  b.ctx = makeRouter(b);
   b.wirePaths = [];
-  b.labelLegs = [];
-  const wired = new Map(); // net -> Set(designator|pin)
+  b.labels = [];
+  b.definiteLabelLegs = [];
+  b.extraLabelLegs = [];
+  b.directGroups = [];
   for (const [name, legs] of netLegs) {
     if (isPowerNet(name) || isGroundNet(name)) continue;
     const group = legs.filter((l) => l.component.block === b.key);
     if (!group.length) continue;
-    if (group.length < 2) {
-      b.labelLegs.push(group[0]);
-      continue;
-    }
-    if (group.length !== legs.length) {
+    if (group.length < 2 || group.length !== legs.length) {
       // A net that spans blocks uses net labels only: mixing a named wire with
       // same-named labels on one net triggers the EDA ONENETNAME rule.
-      for (const leg of group) b.labelLegs.push(leg);
+      for (const leg of group) b.definiteLabelLegs.push(leg);
       continue;
     }
-    const ptsOf = (l) => pinPos(l.component, l.geomPin);
-    const edges = [];
-    for (let i = 0; i < group.length; i++) {
-      for (let j = i + 1; j < group.length; j++) {
-        const a = ptsOf(group[i]), c = ptsOf(group[j]);
-        edges.push({ i, j, d: Math.abs(a.x - c.x) + Math.abs(a.y - c.y) });
-      }
-    }
-    edges.sort((x, y) => x.d - y.d);
-    const parent = group.map((_, i) => i);
-    const find = (i) => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
-    const routedLegs = new Set();
-    let routedEdges = 0;
-    for (const e of edges) {
-      const ri = find(e.i), rj = find(e.j);
-      if (ri === rj) continue;
-      parent[ri] = rj;
-      const a = group[e.i], c = group[e.j];
-      const res = astar(b.ctx, name, ptsOf(a), ptsOf(c));
-      let path = res && res.path;
-      if (path) {
-        const pa = ptsOf(a), pc = ptsOf(c);
-        const endKeys = new Set([cellKey(gridIndex(pa.x), gridIndex(pa.y)), cellKey(gridIndex(pc.x), gridIndex(pc.y))]);
-        const hit = pathHitsForeignPin(b.ctx, path, endKeys);
-        if (hit) {
-          path = null;
-          note('route rejected (foreign pin) ' + name + ' :: ' + hit.ref + ' @ ' + hit.x + ',' + hit.y);
-        }
-      }
-      if (!path) {
-        connectivityPlan.failedRoutes.push({ net: name, block: b.key, legs: [a.ref + '.' + a.geomPin.pinNumber, c.ref + '.' + c.geomPin.pinNumber], reason: 'no orthogonal path without crossing another net', from: ptsOf(a), to: ptsOf(c), dbg: (res && res.dbg) || null });
-        continue;
-      }
-      markPath(b.ctx, path);
-      b.wirePaths.push({ net: name, pts: path });
-      routedEdges++;
-      routedLegs.add(a.designator || a.ref);
-      routedLegs.add(c.designator || c.ref);
-    }
-    for (const leg of group) {
-      if (routedLegs.has(leg.designator || leg.ref) || routedLegs.has(leg.ref)) continue;
-      b.labelLegs.push(leg);
-    }
-    if (routedEdges) {
-      connectivityPlan.directNets.push({ net: name, block: b.key, edges: routedEdges, legs: group.map((l) => l.ref + '.' + l.geomPin.pinNumber) });
-      connectivityPlan.localBranches += routedEdges;
-    }
+    b.directGroups.push({ net: name, group });
   }
 }
-const directNetNames = [...new Set(connectivityPlan.directNets.map((d) => d.net))];
+
 
 // ---------------------------------------------------------------------------
 // 16. Net-label planning: horizontal on left/right pins, vertical on top /
 //     bottom pins, pushed outward (grid multiples only) until collision free.
+//     Called twice per block: once for the certain labels before routing, once
+//     for legs that could not be routed.
 // ---------------------------------------------------------------------------
 const FLAG_BOX = 22;
-for (const b of activeBlocks) {
-  b.labels = [];
+// A power/ground flag is not centred on its pin: the ground glyph hangs below
+// the pin and the power glyph rises above it.  Reserve the measured envelope
+// symmetrically so a flag can never fall outside the frame that sized itself
+// from this content box.
+const FLAG_HALF_W = 12;
+const FLAG_EXTENT = 22;
+function planBlockLabels(b, legs) {
+  const pending = (legs || []).filter(Boolean);
+  if (!pending.length) {
+    b.stubSegs = [];
+    for (const l of b.labels) {
+      if (!l.stub) continue;
+      for (let k = 0; k + 1 < l.stub.length; k++) b.stubSegs.push({ x1: l.stub[k].x, y1: l.stub[k].y, x2: l.stub[k + 1].x, y2: l.stub[k + 1].y });
+    }
+    b.labelMinDistance = b.labels.length ? Math.min(...b.labels.map((l) => (l.dist || 0))) : null;
+    b.labelsAtPin = b.labels.filter((l) => !l.dist || l.overlap).length;
+    return;
+  }
   const placedBoxes = [];
   const flags = [];
   const wireSegs = [];
   const stubSegs = [];
+  for (const l of b.labels) {
+    placedBoxes.push(l.box);
+    if (l.stub) for (let k = 0; k + 1 < l.stub.length; k++) stubSegs.push({ x1: l.stub[k].x, y1: l.stub[k].y, x2: l.stub[k + 1].x, y2: l.stub[k + 1].y });
+  }
   for (const w of b.wirePaths) {
     for (let i = 0; i + 1 < w.pts.length; i++) wireSegs.push({ x1: w.pts[i].x, y1: w.pts[i].y, x2: w.pts[i + 1].x, y2: w.pts[i + 1].y });
+  }
+  for (const [name, lgs] of netLegs) {
+    if (!isPowerNet(name) && !isGroundNet(name)) continue;
+    for (const leg of lgs) {
+      if (leg.component.block !== b.key) continue;
+      const p = pinPos(leg.component, leg.geomPin);
+      flags.push({ minX: p.x - FLAG_HALF_W, maxX: p.x + FLAG_HALF_W, minY: p.y - FLAG_EXTENT, maxY: p.y + FLAG_EXTENT });
+    }
   }
   const bodies = b.components.map((c) => ({ box: { minX: c.bx - 3, maxX: c.bx + c.w + 3, minY: c.by - 3, maxY: c.by + c.h + 3 }, inst: c }));
   const pinPoints = [];
@@ -1450,56 +1578,81 @@ for (const b of activeBlocks) {
     const y0 = Math.min(s.y1, s.y2), y1 = Math.max(s.y1, s.y2);
     return !(x1 < box.minX - p || x0 > box.maxX + p || y1 < box.minY - p || y0 > box.maxY + p);
   };
-  b.labelLegs.sort((x, y) => {
+  const sortedLegs = pending.slice().sort((x, y) => {
     const sx = pinSideOf(x.component, x.geomPin), sy = pinSideOf(y.component, y.geomPin);
     const px = pinPos(x.component, x.geomPin), py = pinPos(y.component, y.geomPin);
     return String(sx).localeCompare(String(sy)) || py.y - px.y || px.x - py.x;
   });
-  for (const leg of b.labelLegs) {
+  const pointOnSeg = (p, s, tol) => {
+    const t = tol == null ? 0.5 : tol;
+    const inX = p.x >= Math.min(s.x1, s.x2) - t && p.x <= Math.max(s.x1, s.x2) + t;
+    const inY = p.y >= Math.min(s.y1, s.y2) - t && p.y <= Math.max(s.y1, s.y2) + t;
+    if (!inX || !inY) return false;
+    if (Math.abs(s.x1 - s.x2) < 0.5) return Math.abs(p.x - s.x1) <= t;
+    if (Math.abs(s.y1 - s.y2) < 0.5) return Math.abs(p.y - s.y1) <= t;
+    return false;
+  };
+  const segTouch = (a, b) => pointOnSeg({ x: a.x1, y: a.y1 }, b) || pointOnSeg({ x: a.x2, y: a.y2 }, b)
+    || pointOnSeg({ x: b.x1, y: b.y1 }, a) || pointOnSeg({ x: b.x2, y: b.y2 }, a);
+  for (const leg of sortedLegs) {
     const c = leg.component;
     const side = pinSideOf(c, leg.geomPin);
     const pin = pinPos(c, leg.geomPin);
     const rot = side === 'left' ? 180 : side === 'top' ? 90 : side === 'bottom' ? 270 : 0;
+    // The EDA draws a net label's text from its anchor along the text baseline.
+    // For a left-side pin the anchor sits left of the pin, so the default
+    // (rotation 0) text grows back over the symbol's pin names.  Mirroring the
+    // label keeps it upright but makes the text grow away from the symbol.
+    const labelRotation = (side === 'left' || side === 'right') ? 0 : rot;
+    const mirror = side === 'left';
     const dirX = side === 'left' ? -1 : side === 'right' ? 1 : 0;
     const dirY = side === 'top' ? 1 : side === 'bottom' ? -1 : 0;
     let placed = null;
-    // Try a small readable offset before parking the label on the pin.
-    for (const dist of [10, 0, 20, 30, 40, 60, 80, 100, 120]) {
-      for (const lat of [0, 10, -10, 20, -20, 30, -30]) {
-        if (lat !== 0 && dist < 20) continue;
-        const corner = { x: pin.x + dirX * dist, y: pin.y + dirY * dist };
-        const anchor = { x: corner.x + (dirY !== 0 ? lat : 0), y: corner.y + (dirX !== 0 ? lat : 0) };
+    const reject = { placed: 0, body: 0, flag: 0, wire: 0, stub: 0, anchor_stub: 0, pin: 0, stub_body: 0, stub_pin: 0, stub_wire: 0, stub_stub: 0 };
+    // Try a readable outward offset before parking the label on the pin.  The
+    // stub leaves the pin *outward* first and only then slides parallel to the
+    // pin row: sliding at the pin itself crosses the neighbouring pins of a
+    // dense row, which is why every label there used to fall back onto its pin.
+    const DISTS = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 120, 140, 160, 180, 200, 220, 240, 260];
+    const LATS = [0, 10, -10, 20, -20, 30, -30, 40, -40, 50, -50, 60, -60, 80, -80, 100, -100, 120, -120];
+    // Straight stubs first: a label row on adjacent pins then fans out by
+    // distance only, so no two stubs can meet at a corner.  Lateral offsets are
+    // only used when every straight distance is blocked.
+    for (const lat of LATS) {
+      for (const dist of DISTS) {
+        const out = { x: pin.x + dirX * dist, y: pin.y + dirY * dist };
+        const anchor = { x: out.x + (dirY !== 0 ? lat : 0), y: out.y + (dirX !== 0 ? lat : 0) };
         const box = labelBox(anchor.x, anchor.y, leg.net, rot);
-        if (placedBoxes.some((pb) => boxesOverlap(box, pb, 1))) continue;
-        if (bodies.some((e) => e.inst !== c && boxesOverlap(box, e.box, 0))) continue;
-        if (flags.some((f) => boxesOverlap(box, f, 1))) continue;
-        if (wireSegs.some((sg) => segHitsBox(sg, box, 2))) continue;
+        if (placedBoxes.some((pb) => boxesOverlap(box, pb, 1))) { reject.placed++; continue; }
+        if (bodies.some((e) => e.inst !== c && boxesOverlap(box, e.box, 0))) { reject.body++; continue; }
+        if (flags.some((f) => boxesOverlap(box, f, 1))) { reject.flag++; continue; }
+        if (wireSegs.some((sg) => segHitsBox(sg, box, 2))) { reject.wire++; continue; }
+        if (stubSegs.some((sg) => segHitsBox(sg, box, 0))) { reject.stub++; continue; }
+        if (stubSegs.some((sg) => pointOnSeg(anchor, sg))) { reject.anchor_stub++; continue; }
         const ownPin = { x: pin.x, y: pin.y };
         let hitsPin = false;
         for (const pp of pinPoints) {
           if (Math.abs(pp.x - ownPin.x) < 0.5 && Math.abs(pp.y - ownPin.y) < 0.5) continue;
           if (pp.x > box.minX - 1 && pp.x < box.maxX + 1 && pp.y > box.minY - 1 && pp.y < box.maxY + 1) { hitsPin = true; break; }
         }
-        if (hitsPin) continue;
-        let stub = null;
-        if (dist > 0) {
-          const pts = lat === 0 ? [pin, anchor] : [pin, corner, anchor];
-          let bad = false;
-          for (let k = 0; k + 1 < pts.length; k++) {
-            const seg = { minX: Math.min(pts[k].x, pts[k + 1].x), maxX: Math.max(pts[k].x, pts[k + 1].x), minY: Math.min(pts[k].y, pts[k + 1].y), maxY: Math.max(pts[k].y, pts[k + 1].y) };
-            if (bodies.some((e) => e.inst !== c && boxesOverlap(seg, e.box, 2))) { bad = true; break; }
-            for (const pp of pinPoints) {
-              if (Math.abs(pp.x - ownPin.x) < 0.5 && Math.abs(pp.y - ownPin.y) < 0.5) continue;
-              const onSeg = pp.x >= seg.minX - 1 && pp.x <= seg.maxX + 1 && pp.y >= seg.minY - 1 && pp.y <= seg.maxY + 1 && (seg.maxX - seg.minX < 1 || seg.maxY - seg.minY < 1);
-              if (onSeg) { bad = true; break; }
-            }
-            if (bad) break;
-            if (wireSegs.some((o) => boxesOverlap(seg, { minX: Math.min(o.x1, o.x2), maxX: Math.max(o.x1, o.x2), minY: Math.min(o.y1, o.y2), maxY: Math.max(o.y1, o.y2) }, 2))) { bad = true; break; }
+        if (hitsPin) { reject.pin++; continue; }
+        const pts = lat === 0 ? [pin, anchor] : [pin, out, anchor];
+        let bad = '';
+        for (let k = 0; k + 1 < pts.length; k++) {
+          const seg = { x1: pts[k].x, y1: pts[k].y, x2: pts[k + 1].x, y2: pts[k + 1].y };
+          const segBox = { minX: Math.min(seg.x1, seg.x2), maxX: Math.max(seg.x1, seg.x2), minY: Math.min(seg.y1, seg.y2), maxY: Math.max(seg.y1, seg.y2) };
+          if (bodies.some((e) => e.inst !== c && boxesOverlap(segBox, e.box, 2))) { bad = 'stub_body'; break; }
+          for (const pp of pinPoints) {
+            if (Math.abs(pp.x - ownPin.x) < 0.5 && Math.abs(pp.y - ownPin.y) < 0.5) continue;
+            const onSeg = pointOnSeg(pp, seg, 1);
+            if (onSeg) { bad = 'stub_pin'; break; }
           }
-          if (bad) continue;
-          stub = pts;
+          if (bad) break;
+          if (wireSegs.some((o) => boxesOverlap(segBox, { minX: Math.min(o.x1, o.x2), maxX: Math.max(o.x1, o.x2), minY: Math.min(o.y1, o.y2), maxY: Math.max(o.y1, o.y2) }, 2))) { bad = 'stub_wire'; break; }
+          if (stubSegs.some((o) => segTouch(seg, o))) { bad = 'stub_stub'; break; }
         }
-        placed = { leg, anchor, rotation: rot, box, dist, lat, stub };
+        if (bad) { reject[bad]++; continue; }
+        placed = { leg, anchor, rotation: rot, labelRotation, mirror, box, dist, lat, stub: pts };
         break;
       }
       if (placed) break;
@@ -1507,8 +1660,7 @@ for (const b of activeBlocks) {
     if (!placed) {
       const anchor = { x: pin.x, y: pin.y };
       const box = labelBox(anchor.x, anchor.y, leg.net, rot);
-      placed = { leg, anchor, rotation: rot, box, dist: 0, lat: 0, stub: null, overlap: true };
-      connectivityPlan.labelConflicts.push({ net: leg.net, block: b.key, ref: c.designator, pin: leg.geomPin.pinNumber, reason: 'no collision-free label slot' });
+      placed = { leg, anchor, rotation: rot, labelRotation, mirror, box, dist: 0, lat: 0, stub: null, overlap: true, reject };
     }
     placedBoxes.push(placed.box);
     if (placed.stub) {
@@ -1521,14 +1673,133 @@ for (const b of activeBlocks) {
   b.labelMinDistance = b.labels.length ? Math.min(...b.labels.map((l) => (l.dist || 0))) : null;
   b.labelsAtPin = b.labels.filter((l) => !l.dist || l.overlap).length;
 }
+
+// Phase B: plan the certain labels first; their boxes and stubs become hard
+// obstacles for the router so no wire can squat in a label lane.
+for (const b of activeBlocks) planBlockLabels(b, b.definiteLabelLegs);
+
+function legKey(leg) {
+  return String(leg.component.designator || leg.component.ref) + '|' + String(leg.geomPin.pinNumber || '');
+}
+function resetBlockConnectivity(b) {
+  connectivityPlan.directNets = connectivityPlan.directNets.filter((d) => d.block !== b.key);
+  connectivityPlan.failedRoutes = connectivityPlan.failedRoutes.filter((f) => f.block !== b.key);
+  connectivityPlan.localBranches = connectivityPlan.directNets.reduce((a, d) => a + (d.edges || 0), 0);
+}
+// Phase C: route the unlabeled legs of every same-block net around the planned
+// labels.  Any leg that could not be wired is collected for a label pass.
+function routeBlockGroups(b, excluded) {
+  b.wirePaths = [];
+  b.extraLabelLegs = [];
+  b.ctx = makeRouter(b, b.labels.map((l) => l.box), b.stubSegs);
+  const ptsOf = (l) => pinPos(l.component, l.geomPin);
+  for (const { net, group } of b.directGroups) {
+    const live = group.filter((l) => !excluded.has(legKey(l)));
+    if (live.length < 2) {
+      for (const l of live) b.extraLabelLegs.push(l);
+      continue;
+    }
+    const edges = [];
+    for (let i = 0; i < live.length; i++) {
+      for (let j = i + 1; j < live.length; j++) {
+        const a = ptsOf(live[i]), c = ptsOf(live[j]);
+        edges.push({ i, j, d: Math.abs(a.x - c.x) + Math.abs(a.y - c.y) });
+      }
+    }
+    edges.sort((x, y) => x.d - y.d);
+    const parent = live.map((_, i) => i);
+    const find = (i) => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
+    const routedLegs = new Set();
+    let routedEdges = 0;
+    for (const e of edges) {
+      const ri = find(e.i), rj = find(e.j);
+      if (ri === rj) continue;
+      parent[ri] = rj;
+      const a = live[e.i], c = live[e.j];
+      const res = astar(b.ctx, net, ptsOf(a), ptsOf(c));
+      let path = res && res.path;
+      if (path) {
+        const pa = ptsOf(a), pc = ptsOf(c);
+        const endKeys = new Set([cellKey(gridIndex(pa.x), gridIndex(pa.y)), cellKey(gridIndex(pc.x), gridIndex(pc.y))]);
+        const hit = pathHitsForeignPin(b.ctx, path, endKeys);
+        if (hit) {
+          path = null;
+          note('route rejected (foreign pin) ' + net + ' :: ' + hit.ref + ' @ ' + hit.x + ',' + hit.y);
+        }
+      }
+      if (!path) {
+        connectivityPlan.failedRoutes.push({ net, block: b.key, legs: [a.ref + '.' + a.geomPin.pinNumber, c.ref + '.' + c.geomPin.pinNumber], reason: 'no orthogonal path without crossing another net', from: ptsOf(a), to: ptsOf(c), dbg: (res && res.dbg) || null });
+        continue;
+      }
+      markPath(b.ctx, path);
+      b.wirePaths.push({ net, pts: path });
+      routedEdges++;
+      routedLegs.add(a.designator || a.ref);
+      routedLegs.add(c.designator || c.ref);
+    }
+    for (const leg of live) {
+      if (routedLegs.has(leg.designator || leg.ref) || routedLegs.has(leg.ref)) continue;
+      b.extraLabelLegs.push(leg);
+    }
+    if (routedEdges) {
+      connectivityPlan.directNets.push({ net, block: b.key, edges: routedEdges, legs: live.map((l) => l.ref + '.' + l.geomPin.pinNumber) });
+      connectivityPlan.localBranches += routedEdges;
+    }
+  }
+}
+for (const b of activeBlocks) routeBlockGroups(b, new Set());
+
+// Phase D: legs that could not be wired get labels after the wires exist (so
+// their boxes avoid the real wire geometry instead of the old planned route).
+for (const b of activeBlocks) planBlockLabels(b, b.extraLabelLegs);
+
+// Phase E: rip-up repair.  A label can still be blocked by a wire of another
+// net that was routed after the label pass.  Rip the block's wires, give those
+// labels priority (plan them with no wires), then re-route around them.
+for (let repair = 0; repair < 4; repair++) {
+  const dirty = activeBlocks.filter((b) => b.labelsAtPin > 0);
+  if (!dirty.length) break;
+  let improved = false;
+  for (const b of dirty) {
+    const before = b.labelsAtPin;
+    const badLegs = b.labels.filter((l) => !l.dist || l.overlap).map((l) => l.leg);
+    if (!badLegs.length) continue;
+    b.labels = b.labels.filter((l) => l.dist && !l.overlap);
+    // Rip the block's wires *before* re-planning the blocked labels: the old
+    // routes are exactly what pushed those labels onto their pins.
+    b.wirePaths = [];
+    planBlockLabels(b, []);
+    planBlockLabels(b, badLegs);
+    resetBlockConnectivity(b);
+    const excluded = new Set(b.labels.map((l) => legKey(l.leg)));
+    routeBlockGroups(b, excluded);
+    planBlockLabels(b, b.extraLabelLegs);
+    if (b.labelsAtPin < before) improved = true;
+  }
+  if (!improved) break;
+}
+const directNetNames = [...new Set(connectivityPlan.directNets.map((d) => d.net))];
+
+connectivityPlan.labelConflicts = activeBlocks.flatMap((b) => b.labels
+  .filter((l) => !l.dist || l.overlap)
+  .map((l) => ({
+    net: l.leg.net, block: b.key, ref: l.leg.component.designator,
+    pin: l.leg.geomPin.pinNumber, side: pinSideOf(l.leg.component, l.leg.geomPin),
+    reject: l.reject || null, reason: 'no collision-free label slot',
+  })));
 connectivityPlan.labelMinDistance = activeBlocks.length
   ? Math.min(...activeBlocks.map((b) => (b.labelMinDistance == null ? 999 : b.labelMinDistance)))
   : null;
 connectivityPlan.labelsAtPin = activeBlocks.reduce((a, b) => a + (b.labelsAtPin || 0), 0);
 
 // ---------------------------------------------------------------------------
-// 17. Page layout: rows of frames with a single uniform gutter.  Frames tile
-//     the whole drawing area, so each page reads as one large drawing.
+// 17. Page layout: frames hug the measured block content and are packed into a
+//     regular two-column mosaic.  Nothing is stretched to fill the page: the
+//     frame width is the measured content width plus a uniform padding (or the
+//     measured title width when that is larger), the frame height is the
+//     content height plus the in-frame title band and the same padding.  Blocks
+//     are paired into rows by measured width/height, rows are bin-packed into
+//     the smallest page count, and each page/row is centred.
 // ---------------------------------------------------------------------------
 for (const b of activeBlocks) {
   const boxes = [];
@@ -1541,12 +1812,17 @@ for (const b of activeBlocks) {
     for (const leg of legs) {
       if (leg.component.block !== b.key) continue;
       const p = pinPos(leg.component, leg.geomPin);
-      boxes.push({ minX: p.x - FLAG_BOX / 2, maxX: p.x + FLAG_BOX / 2, minY: p.y - FLAG_BOX / 2, maxY: p.y + FLAG_BOX / 2 });
+      boxes.push({ minX: p.x - FLAG_HALF_W, maxX: p.x + FLAG_HALF_W, minY: p.y - FLAG_EXTENT, maxY: p.y + FLAG_EXTENT });
     }
   }
   b.content = unionBoxes(boxes);
-  b.cw = Math.ceil(boxW(b.content) + 2 * 12);
-  b.ch = Math.ceil(boxH(b.content) + 2 * 12) + 26;
+  b.contentW = boxW(b.content);
+  b.contentH = boxH(b.content);
+  b.cw = Math.max(
+    Math.ceil(b.contentW + 2 * BLOCK_PAD_X),
+    Math.ceil(textWidthApprox(b.title, TITLE_FONT) + 2 * TITLE_PAD_X),
+  );
+  b.ch = Math.ceil(b.contentH + TITLE_BAND + 2 * BLOCK_PAD_Y);
 }
 const AREA = { x0: 30, y0: 190, x1: PAGE_W - 30, y1: PAGE_H - 30 };
 const AREA_W = AREA.x1 - AREA.x0;
@@ -1554,77 +1830,83 @@ const AREA_H = AREA.y1 - AREA.y0;
 const GUTTER = 26;
 const orderIndex = (k) => { const i = BLOCK_ORDER.indexOf(k); return i < 0 ? 99 : i; };
 const ordered = activeBlocks.slice().sort((a, b) => orderIndex(a.key) - orderIndex(b.key));
-function buildRows(list, limit) {
-  const out = [];
-  for (const b of list) {
-    const row = out[out.length - 1];
-    if (row && row.w + GUTTER + b.cw > limit) out.push({ blocks: [b], w: b.cw, h: b.ch });
-    else if (row) { row.blocks.push(b); row.w += GUTTER + b.cw; row.h = Math.max(row.h, b.ch); }
-    else out.push({ blocks: [b], w: b.cw, h: b.ch });
-  }
-  return out;
-}
-function pageHeight(rowsInPage) {
-  let h = 0;
-  for (const r of rowsInPage) h += r.h + GUTTER;
-  return h - GUTTER;
-}
-function greedyPages(rowList) {
-  const pages = [];
-  let cur = [];
-  for (const r of rowList) {
-    if (cur.length && pageHeight([...cur, r]) > AREA_H) { pages.push(cur); cur = [r]; }
-    else cur.push(r);
-  }
-  if (cur.length) pages.push(cur);
-  return pages;
-}
-const totalArea = ordered.reduce((a, b) => a + b.cw * b.ch, 0);
-const pagesEstimate = Math.max(1, Math.ceil(totalArea / (AREA_W * AREA_H * 0.55)));
-const targetRows = Math.min(ordered.length, pagesEstimate * 2);
-let pageRows = null;
-if (targetRows >= 2 && targetRows % 2 === 0) {
-  for (let frac = 1.0; frac >= 0.4; frac -= 0.03) {
-    const rowList = buildRows(ordered, AREA_W * frac);
-    if (rowList.length !== targetRows) continue;
-    const pagesTest = [];
-    for (let i = 0; i < rowList.length; i += 2) pagesTest.push(rowList.slice(i, i + 2));
-    if (pagesTest.every((pg) => pageHeight(pg) <= AREA_H)) { pageRows = pagesTest; break; }
-  }
-}
-if (!pageRows) pageRows = greedyPages(buildRows(ordered, AREA_W));
-const pageLayouts = pageRows.map((pr) => {
-  const sumH = pr.reduce((a, r) => a + r.h, 0);
-  const availH = AREA_H - (pr.length - 1) * GUTTER;
-  const scale = sumH > 0 ? availH / sumH : 1;
-  const heights = pr.map((r) => Math.floor((r.h * scale) / GRID) * GRID);
-  const usedH = heights.reduce((a, v) => a + v, 0) + (pr.length - 1) * GUTTER;
-  heights[heights.length - 1] += AREA_H - usedH;
-  const frames = [];
-  let top = AREA.y1;
-  for (let ri = 0; ri < pr.length; ri++) {
-    const r = pr[ri];
-    const h = heights[ri];
-    const rowTop = top;
-    top -= h + GUTTER;
-    const sumW = r.blocks.reduce((a, b) => a + b.cw, 0);
-    const availW = AREA_W - (r.blocks.length - 1) * GUTTER;
-    const wscale = sumW > 0 ? availW / sumW : 1;
-    const widths = r.blocks.map((b) => Math.max(b.cw, Math.floor((b.cw * wscale) / GRID) * GRID));
-    const usedW = widths.reduce((a, v) => a + v, 0) + (r.blocks.length - 1) * GUTTER;
-    widths[widths.length - 1] += AREA_W - usedW;
-    let left = AREA.x0;
-    for (let bi = 0; bi < r.blocks.length; bi++) {
-      frames.push({
-        block: r.blocks[bi],
-        minX: left, maxX: left + widths[bi],
-        minY: rowTop - h, maxY: rowTop,
-        width: widths[bi], height: h,
-      });
-      left += widths[bi] + GUTTER;
+
+// Pair blocks into rows.  A row holds at most two blocks that really fit side
+// by side; among the fitting partners the one that fills the row width while
+// keeping similar heights wins.  No block names are involved.
+function pairRows(list) {
+  const pool = list.slice().sort((a, z) => z.ch - a.ch || z.cw - a.cw || orderIndex(a.key) - orderIndex(z.key));
+  const rows = [];
+  const used = new Set();
+  for (const b of pool) {
+    if (used.has(b.key)) continue;
+    let best = null;
+    for (const c of pool) {
+      if (c === b || used.has(c.key)) continue;
+      const width = b.cw + GUTTER + c.cw;
+      if (width > AREA_W) continue;
+      const score = width - 0.5 * Math.abs(b.ch - c.ch);
+      if (!best || score > best.score) best = { c, score };
+    }
+    if (best) {
+      used.add(b.key); used.add(best.c.key);
+      rows.push({ blocks: [b, best.c] });
+    } else {
+      used.add(b.key);
+      rows.push({ blocks: [b] });
     }
   }
-  return { rows: pr, frames };
+  for (const r of rows) {
+    r.w = r.blocks.reduce((a, b) => a + b.cw, 0) + (r.blocks.length - 1) * GUTTER;
+    r.h = Math.max(...r.blocks.map((b) => b.ch));
+  }
+  return rows;
+}
+function packRows(rows, pageCount) {
+  const bins = Array.from({ length: pageCount }, () => ({ rows: [], height: 0 }));
+  const pool = rows.slice().sort((a, b) => b.h - a.h || orderIndex(a.blocks[0].key) - orderIndex(b.blocks[0].key));
+  for (const r of pool) {
+    let best = bins[0];
+    for (const bin of bins) if (bin.height < best.height) best = bin;
+    best.rows.push(r);
+    best.height += r.h + (best.rows.length > 1 ? GUTTER : 0);
+  }
+  return bins;
+}
+const rows = pairRows(ordered);
+const totalFrameArea = ordered.reduce((a, b) => a + b.cw * b.ch, 0);
+const pageEstimate = Math.max(1, Math.ceil(totalFrameArea / (AREA_W * AREA_H * 0.62)));
+let pageCount = Math.min(rows.length, pageEstimate);
+let bins = null;
+for (let p = Math.max(1, pageCount); p <= Math.max(pageCount, Math.min(rows.length, pageCount + 3)); p++) {
+  const test = packRows(rows, p);
+  if (test.every((bin) => bin.height <= AREA_H)) { bins = test; pageCount = p; break; }
+}
+if (!bins) {
+  bins = rows.map((r) => ({ rows: [r], height: r.h }));
+  pageCount = bins.length;
+}
+const pageLayouts = bins.map((bin) => {
+  const pageRows = bin.rows.slice().sort((a, b) => orderIndex(a.blocks[0].key) - orderIndex(b.blocks[0].key));
+  const totalH = pageRows.reduce((a, r) => a + r.h, 0) + Math.max(0, pageRows.length - 1) * GUTTER;
+  let cursor = Math.round(AREA.y1 - Math.max(0, (AREA_H - totalH) / 2));
+  const frames = [];
+  for (const r of pageRows) {
+    const rowTop = cursor;
+    cursor -= r.h + GUTTER;
+    let left = Math.round(AREA.x0 + Math.max(0, (AREA_W - r.w) / 2));
+    const rowBlocks = r.blocks.slice().sort((a, b) => orderIndex(a.key) - orderIndex(b.key));
+    for (const b of rowBlocks) {
+      frames.push({
+        block: b,
+        minX: left, maxX: left + b.cw,
+        minY: rowTop - b.ch, maxY: rowTop,
+        width: b.cw, height: b.ch,
+      });
+      left += b.cw + GUTTER;
+    }
+  }
+  return { rows: pageRows, frames };
 });
 const usedPages = pageLayouts;
 
@@ -1634,12 +1916,32 @@ if (meta.layout_only) {
     layoutOnly: true,
     blocks: activeBlocks.map((b) => ({
       key: b.key, cw: b.cw, ch: b.ch, content: b.content,
-      comps: b.components.map((c) => ({ ref: c.designator, bx: c.bx, by: c.by, w: c.w, h: c.h, bb: c.bb, laneL: c.laneL, laneR: c.laneR, laneT: c.laneT, laneB: c.laneB, eb: c.eb, rot: c.rot, pin0: (c.geom && c.geom.pins && c.geom.pins[0]) || null, ppos: (c.geom && c.geom.pins && c.geom.pins[0]) ? pinPos(c, c.geom.pins[0]) : null })),
-      labels: b.labels.map((l) => ({ net: l.leg.net, anchor: l.anchor, box: l.box, rot: l.rotation, dist: l.dist })),
+      comps: b.components.map((c) => ({
+        ref: c.designator, bx: c.bx, by: c.by, w: c.w, h: c.h, bb: c.bb,
+        laneL: c.laneL, laneR: c.laneR, laneT: c.laneT, laneB: c.laneB, eb: c.eb, rot: c.rot,
+        pins: ((c.geom && c.geom.pins) || []).map((gp) => ({
+          n: String(gp.pinNumber || ''), name: String(gp.pinName || ''),
+          side: pinSideOf(c, gp), pos: pinPos(c, gp),
+          net: c.pinNets.get(String(gp.pinNumber || '')) || '',
+        })),
+      })),
+      labels: b.labels.map((l) => ({
+        net: l.leg.net, ref: l.leg.component.designator, pin: l.leg.geomPin.pinNumber,
+        side: pinSideOf(l.leg.component, l.leg.geomPin),
+        anchor: l.anchor, box: l.box, rot: l.rotation, dist: l.dist, lat: l.lat,
+        stub: l.stub, overlap: !!l.overlap, reject: l.reject || null,
+      })),
+      labelsAtPin: b.labelsAtPin,
       wires: b.wirePaths.map((w) => ({ net: w.net, pts: w.pts })),
     })),
     pages: pageLayouts.map((p) => p.frames.map((f) => ({ key: f.block.key, minX: f.minX, minY: f.minY, width: f.width, height: f.height }))),
-    direct: connectivityPlan.directNets.length, failedRoutes: connectivityPlan.failedRoutes, labels: activeBlocks.map((b) => b.labels.length),
+    direct: connectivityPlan.directNets.length, failedRoutes: connectivityPlan.failedRoutes,
+    labels: activeBlocks.map((b) => b.labels.length),
+    labelConflicts: connectivityPlan.labelConflicts,
+    labelsAtPin: connectivityPlan.labelsAtPin,
+    unresolved,
+    missing,
+    unitPlans,
     log,
   };
 }
@@ -1717,6 +2019,7 @@ const infoPanels = [];
 const frameRects = [];
 const framePlan = [];
 const frameReadback = [];
+const frameTitles = [];
 const totalPages = usedPages.length;
 
 for (let pi = 0; pi < usedPages.length; pi++) {
@@ -1809,6 +2112,76 @@ for (let pi = 0; pi < usedPages.length; pi++) {
     }
     return null;
   };
+  const textBBox = async (id) => {
+    if (!id) return null;
+    try {
+      const bb = await eda.sch_Primitive.getPrimitivesBBox([id]);
+      if (!bb) return null;
+      return {
+        minX: Number(bb.minX), minY: Number(bb.minY),
+        maxX: Number(bb.maxX), maxY: Number(bb.maxY),
+      };
+    } catch (e) { return null; }
+  };
+  // Create the block title, read its real bbox back and translate it so the
+  // measured box is inside the frame with the requested padding.  The align
+  // mode of the text API is not trusted: the measured bbox is authoritative.
+  const placeFrameTitle = async (f) => {
+    const rec = {
+      page: name, key: f.block.key, text: f.block.title,
+      font: TITLE_FONT, id: null, bbox: null, inside: false,
+      adjusted: false, frame: { minX: r1(f.minX), minY: r1(f.minY), maxX: r1(f.maxX), maxY: r1(f.maxY) },
+    };
+    let text = null;
+    try {
+      const targetMinX = f.minX + TITLE_PAD_X;
+      const targetMaxY = f.maxY - TITLE_PAD_TOP;
+      text = await eda.sch_PrimitiveText.create(targetMinX, targetMaxY - TITLE_FONT, f.block.title, 0, '#1F3864', 'Arial', TITLE_FONT, true, false, false, 3);
+      rec.id = text && text.getState_PrimitiveId ? text.getState_PrimitiveId() : null;
+      try { if (text && text.done) await text.done(); } catch (e) { note('frame title done failed: ' + f.block.key + ' :: ' + e); }
+      await sleep(120);
+      let bb = await textBBox(rec.id);
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (!bb) break;
+        const wantX = f.minX + TITLE_PAD_X;
+        const wantMaxY = f.maxY - TITLE_PAD_TOP;
+        const dx = wantX - bb.minX;
+        const dy = wantMaxY - bb.maxY;
+        if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+          try {
+            await text.setState_X((text.getState_X ? text.getState_X() : wantX) + dx);
+            await text.setState_Y((text.getState_Y ? text.getState_Y() : wantMaxY - TITLE_FONT) + dy);
+            try { if (text.done) await text.done(); } catch (e) { note('frame title move commit failed: ' + f.block.key + ' :: ' + e); }
+            await sleep(120);
+            bb = await textBBox(rec.id);
+            rec.adjusted = true;
+          } catch (e) { note('frame title move failed: ' + f.block.key + ' :: ' + e); break; }
+        }
+        // A title wider than the frame is a layout bug, not a reason to hide
+        // it: step the font down to the allowed minimum and retry.
+        if (bb && bb.maxX > f.maxX - TITLE_MIN_PAD && rec.font > TITLE_FONT_MIN) {
+          rec.font -= 1;
+          try {
+            await text.setState_FontSize(rec.font);
+            await text.setState_X((text.getState_X ? text.getState_X() : wantX) + (wantX - bb.minX));
+            await text.setState_Y(f.maxY - TITLE_PAD_TOP - rec.font);
+            try { if (text.done) await text.done(); } catch (e) {}
+            await sleep(120);
+            bb = await textBBox(rec.id);
+            rec.adjusted = true;
+          } catch (e) { note('frame title resize failed: ' + f.block.key + ' :: ' + e); break; }
+          continue;
+        }
+        break;
+      }
+      rec.bbox = bb;
+      rec.inside = !!bb
+        && bb.minX >= f.minX + TITLE_MIN_PAD && bb.maxX <= f.maxX - TITLE_MIN_PAD
+        && bb.minY >= f.minY + TITLE_MIN_PAD && bb.maxY <= f.maxY - TITLE_MIN_PAD;
+    } catch (e) { note('frame title failed: ' + f.block.key + ' :: ' + e); }
+    frameTitles.push(rec);
+    return rec;
+  };
   for (const f of frames) {
     const plan = { page: name, key: f.block.key, left: r1(f.minX), top: r1(f.maxY), width: r1(f.width), height: r1(f.height) };
     framePlan.push(plan);
@@ -1818,12 +2191,12 @@ for (let pi = 0; pi < usedPages.length; pi++) {
       continue;
     }
     frameRects.push({ page: name, key: f.block.key, rectId: rb.id, titleId: null, left: rb.left, top: rb.top, width: rb.width, height: rb.height });
-    try {
-      const titleText = await eda.sch_PrimitiveText.create(f.minX + 10, f.maxY - 8, f.block.title, 0, '#1F3864', 'Arial', 18, true, false, false, 1);
-      if (titleText && titleText.done) { try { await titleText.done(); } catch (e) { note('frame title done failed: ' + f.block.key + ' :: ' + e); } }
-      const last = frameRects[frameRects.length - 1];
-      last.titleId = titleText && titleText.getState_PrimitiveId ? titleText.getState_PrimitiveId() : null;
-    } catch (e) { note('frame title failed: ' + f.block.key + ' :: ' + e); }
+    const titleRec = await placeFrameTitle(f);
+    const last = frameRects[frameRects.length - 1];
+    last.titleId = titleRec.id;
+    last.title_bbox = titleRec.bbox;
+    last.title_font = titleRec.font;
+    last.title_inside = titleRec.inside;
   }
   try {
     const actualRects = await eda.sch_PrimitiveRectangle.getAll();
@@ -1850,17 +2223,21 @@ for (let pi = 0; pi < usedPages.length; pi++) {
     ];
     let y = AREA.y0 - 14;
     for (const line of lines) {
-      await eda.sch_PrimitiveText.create(AREA.x0 + 6, y, String(line), 0, '#606060', 'Arial', 11, false, false, false, 3);
-      y -= 16;
+      await eda.sch_PrimitiveText.create(AREA.x0 + 6, y, String(line), 0, '#606060', 'Arial', 10, false, false, false, 3);
+      y -= 14;
     }
     infoPanels.push({ page: name, lines });
   } catch (e) { note('info panel failed: ' + name + ' :: ' + e); }
 
-  // Content offsets: centre the block content inside its frame, grid aligned.
+  // Content offsets: centre the block content in the part of the frame below
+  // the in-frame title band, grid aligned.
   for (const f of frames) {
     const b = f.block;
+    const contentBottom = f.minY + BLOCK_PAD_Y;
+    const contentTop = f.maxY - TITLE_BAND - BLOCK_PAD_Y;
+    const availH = contentTop - contentBottom;
     b.ox = Math.round((f.minX + (f.width - boxW(b.content)) / 2 - b.content.minX) / GRID) * GRID;
-    b.oy = Math.round((f.minY + (f.height - 26 - boxH(b.content)) / 2 - b.content.minY) / GRID) * GRID;
+    b.oy = Math.round((contentBottom + Math.max(0, (availH - boxH(b.content)) / 2) - b.content.minY) / GRID) * GRID;
     f.ox = b.ox; f.oy = b.oy;
   }
   pageResults.push({
@@ -1907,6 +2284,67 @@ for (const pr of pageResults) {
         c.failed = true;
       }
     }
+    // Safety net for library symbols whose real primitive bbox is taller than
+    // the geometry used to size the frame: if the placed content reaches into
+    // the in-frame title band, shift the whole block down (labels/wires are
+    // created later from f.oy, so they follow) instead of moving the title out
+    // of the frame or hiding it.
+    const titleRec = frameTitles.find((t) => t.page === pr.name && t.key === f.block.key);
+    if (titleRec && titleRec.bbox) {
+      const live = f.block.components.filter((c) => !c.failed && c.bbox).map((c) => c.bbox);
+      const u = unionBoxes(live);
+      if (u && boxesOverlap(u, titleRec.bbox, 1)) {
+        let dy = titleRec.bbox.minY - 3 - u.maxY;
+        dy = Math.floor(dy / GRID) * GRID;
+        const lowest = f.minY + BLOCK_PAD_Y;
+        if (u.minY + dy < lowest) dy = Math.floor((lowest - u.minY) / GRID) * GRID;
+        if (dy < 0) {
+          let moved = 0;
+          for (const c of f.block.components) {
+            if (c.failed || !c.primitiveId) continue;
+            try {
+              await eda.sch_PrimitiveComponent.modify(c.primitiveId, { x: c.anchorX, y: c.anchorY + dy });
+              c.anchorY += dy; c.finalY += dy;
+              c.oy = (c.oy || 0) + dy;
+              if (c.bbox) { c.bbox.minY += dy; c.bbox.maxY += dy; }
+              for (const p of (c.pins || [])) p.y += dy;
+              moved++;
+            } catch (e) { note('title clearance move failed: ' + c.designator + ' :: ' + e); }
+          }
+          if (moved) {
+            f.oy += dy;
+            f.block.oy += dy;
+            // The frame also has to grow downwards, otherwise the shifted
+            // content (and its labels) would leave the frame.  Keep the top
+            // fixed so the title stays where it was measured.
+            const growBy = -dy;
+            let minBottom = AREA.y0;
+            for (const other of pr.frames) {
+              if (other === f) continue;
+              const overlapX = other.minX < f.maxX && other.maxX > f.minX;
+              if (overlapX && other.maxY < f.maxY) minBottom = Math.max(minBottom, other.maxY + GUTTER);
+            }
+            const newHeight = Math.min(f.height + growBy, f.maxY - minBottom);
+            if (newHeight > f.height + 0.5) {
+              const rec = frameRects.find((r) => r.page === pr.name && r.key === f.block.key);
+              if (rec && rec.rectId) {
+                try {
+                  await eda.sch_PrimitiveRectangle.modify(rec.rectId, { height: newHeight });
+                  rec.height = newHeight;
+                  f.height = newHeight;
+                  f.minY = f.maxY - newHeight;
+                  const planRec = framePlan.find((r) => r.page === pr.name && r.key === f.block.key);
+                  if (planRec) planRec.height = newHeight;
+                  const rb = frameReadback.find((r) => r.page === pr.name && r.id === rec.rectId);
+                  if (rb) rb.height = newHeight;
+                } catch (e) { note('frame growth failed: ' + f.block.key + ' :: ' + e); }
+              }
+            }
+            note('title clearance: moved ' + f.block.key + ' by ' + dy + ' on ' + pr.name);
+          }
+        }
+      }
+    }
   }
 }
 await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 90000 }).catch(() => null);
@@ -1914,6 +2352,174 @@ await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 90000 }).catch(() =
 // Verify planned == real pin positions (wire endpoints must land on pins).
 const actualPin = new Map();
 for (const c of placedInstances) for (const p of (c.pins || [])) actualPin.set(c.designator + '|' + p.number, { x: p.x, y: p.y });
+// Some category-matched symbols report a body/origin in geometry that is
+// shifted from the primitive the EDA actually creates.  That makes every pin
+// (and therefore every net label) land at a fixed offset.  If all pins share
+// the same delta, move the component once so its real pins match the planned
+// geometry used by the frame / label planner.
+const pinCorrections = [];
+for (const c of placedInstances) {
+  const deltas = [];
+  for (const gp of (c.geom && c.geom.pins) || []) {
+    const real = actualPin.get(c.designator + '|' + String(gp.pinNumber || ''));
+    if (!real) continue;
+    const p = pinPos(c, gp);
+    deltas.push({ dx: real.x - (p.x + (c.ox || 0)), dy: real.y - (p.y + (c.oy || 0)) });
+  }
+  if (!deltas.length) continue;
+  const pick = (arr) => arr.slice().sort((a, b) => a - b)[Math.floor(arr.length / 2)];
+  const dx = pick(deltas.map((d) => d.dx));
+  const dy = pick(deltas.map((d) => d.dy));
+  const consistent = deltas.every((d) => Math.abs(d.dx - dx) < 1 && Math.abs(d.dy - dy) < 1);
+  if (!consistent || (Math.abs(dx) <= 0.5 && Math.abs(dy) <= 0.5)) continue;
+  try {
+    await eda.sch_PrimitiveComponent.modify(c.primitiveId, { x: c.anchorX + dx, y: c.anchorY + dy });
+    c.anchorX += dx; c.anchorY += dy;
+    c.finalX += dx; c.finalY += dy;
+    if (c.bbox) { c.bbox.minX += dx; c.bbox.maxX += dx; c.bbox.minY += dy; c.bbox.maxY += dy; }
+    for (const p of (c.pins || [])) { p.x += dx; p.y += dy; }
+    for (const gp of (c.geom && c.geom.pins) || []) {
+      const key = c.designator + '|' + String(gp.pinNumber || '');
+      const real = actualPin.get(key);
+      if (real) { real.x += dx; real.y += dy; }
+    }
+    pinCorrections.push({ ref: c.designator, dx: r1(dx), dy: r1(dy) });
+    note('pin geometry correction: ' + c.designator + ' moved by ' + r1(dx) + ',' + r1(dy));
+  } catch (e) { note('pin geometry correction failed: ' + c.designator + ' :: ' + e); }
+}
+// Re-measure the real primitive bbox after the pin correction and make the
+// block content fit under the in-frame title band.  Some library symbols (a
+// character LCD module, for example) draw attribute text above the body, so the
+// geometry used to size the frame is smaller than the primitive the EDA really
+// creates.  Shift the whole block (components plus the offset later used for
+// labels / wires / flags) and grow the frame downwards when needed.
+for (const pr of pageResults) {
+  await eda.dmt_EditorControl.openDocument(pr.uuid);
+  await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 90000 }).catch(() => null);
+  for (const f of pr.frames) {
+    const comps = f.block.components.filter((c) => !c.failed && c.primitiveId);
+    if (!comps.length) continue;
+    let u = null;
+    for (const c of comps) {
+      try {
+        const bb = await eda.sch_Primitive.getPrimitivesBBox([c.primitiveId]);
+        if (bb) c.bbox = { minX: Number(bb.minX), minY: Number(bb.minY), maxX: Number(bb.maxX), maxY: Number(bb.maxY) };
+      } catch (e) { note('content bbox readback failed: ' + c.designator + ' :: ' + e); }
+      if (c.bbox) u = unionBoxes([u, c.bbox]);
+    }
+    if (!u) continue;
+    const titleRec = frameTitles.find((t) => t.page === pr.name && t.key === f.block.key);
+    const topLimit = titleRec && titleRec.bbox ? titleRec.bbox.minY - 3 : f.maxY - TITLE_BAND - TITLE_PAD_BOTTOM;
+    const bottomLimit = f.minY + BLOCK_PAD_Y;
+    const leftLimit = f.minX + BLOCK_PAD_X;
+    const rightLimit = f.maxX - BLOCK_PAD_X;
+    let dx = 0, dy = 0, growUp = 0;
+    if (u.maxY > topLimit + 0.5) {
+      // Prefer raising the frame top over shifting the content down: the extra
+      // primitive height is usually attribute text above the body, and a
+      // taller frame keeps the planned label/wire offsets untouched.  The
+      // rectangle API cannot move its top, so recreate it at the new geometry.
+      const need = Math.ceil((u.maxY - topLimit) / GRID) * GRID;
+      let maxTop = AREA.y1;
+      for (const other of pr.frames) {
+        if (other === f) continue;
+        const overlapX = other.minX < f.maxX && other.maxX > f.minX;
+        if (overlapX && other.minY > f.maxY - 1) maxTop = Math.min(maxTop, other.minY - GUTTER);
+      }
+      const rec = frameRects.find((r) => r.page === pr.name && r.key === f.block.key);
+      if (rec && rec.rectId && f.maxY + need <= maxTop + 0.5) {
+        let newRect = null;
+        try {
+          newRect = await eda.sch_PrimitiveRectangle.create(f.minX, f.maxY + need, f.width, f.height + need, 0, 0, '#1F3864', 'none', 2, 0, 'None');
+          if (newRect && newRect.done) await newRect.done();
+        } catch (e) { note('content fit frame raise failed: ' + f.block.key + ' :: ' + e); }
+        const newId = newRect && newRect.getState_PrimitiveId ? newRect.getState_PrimitiveId() : null;
+        let committed = false;
+        if (newId) {
+          for (let i = 0; i < 16 && !committed; i++) {
+            try {
+              const all = await eda.sch_PrimitiveRectangle.getAll();
+              committed = (all || []).some((r) => r.getState_PrimitiveId() === newId);
+            } catch (e) { committed = false; }
+            if (!committed) await sleep(125);
+          }
+        }
+        if (newId && committed) {
+          const oldId = rec.rectId;
+          try { await eda.sch_PrimitiveRectangle.delete([oldId]); } catch (e) { note('content fit old frame delete failed: ' + f.block.key + ' :: ' + e); }
+          growUp = need;
+          rec.rectId = newId;
+          rec.top = f.maxY + need;
+          rec.width = f.width;
+          rec.height = f.height + need;
+          f.maxY += need;
+          f.height += need;
+          const planRec = framePlan.find((r) => r.page === pr.name && r.key === f.block.key);
+          if (planRec) { planRec.top = f.maxY; planRec.height = f.height; planRec.width = f.width; }
+          const rb = frameReadback.find((r) => r.page === pr.name && r.id === oldId);
+          if (rb) { rb.id = newId; rb.top = f.maxY; rb.height = f.height; }
+        } else if (newId) {
+          try { await eda.sch_PrimitiveRectangle.delete([newId]); } catch (e) {}
+        }
+      }
+      if (!growUp) dy = Math.floor((topLimit - u.maxY) / GRID) * GRID;
+    }
+    if (u.minY + dy < bottomLimit - 0.5) dy = Math.ceil((bottomLimit - u.minY) / GRID) * GRID;
+    if (u.maxX > rightLimit + 0.5) dx = Math.floor((rightLimit - u.maxX) / GRID) * GRID;
+    if (u.minX + dx < leftLimit - 0.5) dx = Math.ceil((leftLimit - u.minX) / GRID) * GRID;
+    if (!dx && !dy && !growUp) continue;
+    let grew = 0;
+    if (dx || dy) {
+      const moved = [];
+      for (const c of comps) {
+        try {
+          await eda.sch_PrimitiveComponent.modify(c.primitiveId, { x: c.anchorX + dx, y: c.anchorY + dy });
+          c.anchorX += dx; c.anchorY += dy;
+          c.finalX += dx; c.finalY += dy;
+          c.ox += dx; c.oy += dy;
+          if (c.bbox) { c.bbox.minX += dx; c.bbox.maxX += dx; c.bbox.minY += dy; c.bbox.maxY += dy; }
+          for (const p of (c.pins || [])) { p.x += dx; p.y += dy; }
+          for (const gp of (c.geom && c.geom.pins) || []) {
+            const real = actualPin.get(c.designator + '|' + String(gp.pinNumber || ''));
+            if (real) { real.x += dx; real.y += dy; }
+          }
+          moved.push(c.designator);
+        } catch (e) { note('content fit move failed: ' + c.designator + ' :: ' + e); }
+      }
+      if (!moved.length && !growUp) continue;
+      f.ox += dx; f.oy += dy;
+      f.block.ox += dx; f.block.oy += dy;
+      // A downward shift moves the planned labels with the components; the
+      // frame has to grow by the same amount or the lowest label leaves it.
+      if (dy < 0) {
+        const growBy = -dy;
+        let minBottom = AREA.y0;
+        for (const other of pr.frames) {
+          if (other === f) continue;
+          const overlapX = other.minX < f.maxX && other.maxX > f.minX;
+          if (overlapX && other.maxY < f.maxY) minBottom = Math.max(minBottom, other.maxY + GUTTER);
+        }
+        const newHeight = Math.min(f.height + growBy, f.maxY - minBottom);
+        if (newHeight > f.height + 0.5) {
+          const rec = frameRects.find((r) => r.page === pr.name && r.key === f.block.key);
+          if (rec && rec.rectId) {
+            try {
+              await eda.sch_PrimitiveRectangle.modify(rec.rectId, { height: newHeight });
+              grew = newHeight - f.height;
+              rec.height = newHeight; f.height = newHeight; f.minY = f.maxY - newHeight;
+              const planRec = framePlan.find((r) => r.page === pr.name && r.key === f.block.key);
+              if (planRec) planRec.height = newHeight;
+              const rb = frameReadback.find((r) => r.page === pr.name && r.id === rec.rectId);
+              if (rb) rb.height = newHeight;
+            } catch (e) { note('content fit frame growth failed: ' + f.block.key + ' :: ' + e); }
+          }
+        }
+      }
+    }
+    note('content fit: moved ' + f.block.key + ' by ' + r1(dx) + ',' + r1(dy) + ' grew ' + r1(grew) + ' raised ' + r1(growUp) + ' on ' + pr.name);
+  }
+}
+
 const pinMismatch = [];
 for (const c of placedInstances) {
   for (const gp of (c.geom && c.geom.pins) || []) {
@@ -1970,30 +2576,67 @@ for (const pr of pageResults) {
     const b = f.block;
     for (const w of b.wirePaths) {
       const flat = [];
-      for (const p of w.pts) flat.push(p.x + f.ox, p.y + f.oy);
+      for (let pi = 0; pi < w.pts.length; pi++) {
+        let x = w.pts[pi].x + f.ox;
+        let y = w.pts[pi].y + f.oy;
+        // Snap wire endpoints to the real pin.  Symbol geometry bboxes can be
+        // a fraction off (e.g. 221 vs 220); an endpoint 1 unit away is not
+        // electrically connected even though it looks right.
+        if (pi === 0 || pi === w.pts.length - 1) {
+          let best = null;
+          for (const leg of (netLegs.get(w.net) || [])) {
+            if (leg.component.block !== b.key) continue;
+            const pp = pinPos(leg.component, leg.geomPin);
+            const d = Math.abs(pp.x + f.ox - x) + Math.abs(pp.y + f.oy - y);
+            if (!best || d < best.d) best = { leg, d };
+          }
+          if (best && best.d <= 10) {
+            const real = (best.leg.component.pins || []).find((p) => String(p.number) === String(best.leg.geomPin.pinNumber || ''));
+            if (real) { x = real.x; y = real.y; }
+          }
+        }
+        flat.push(x, y);
+      }
       try {
         const wireNet = namedNets.has(w.net) ? '' : w.net;
         namedNets.add(w.net);
         const obj = await createWireSafe(pr.index, wireNet, flat);
-        plannedWires.push({ net: w.net, kind: 'direct', page: pr.index, block: b.key, pts: w.pts.map((p) => [p.x + f.ox, p.y + f.oy]) });
+        const snapped = [];
+        for (let k = 0; k + 1 < flat.length; k += 2) snapped.push([flat[k], flat[k + 1]]);
+        plannedWires.push({ net: w.net, kind: 'direct', page: pr.index, block: b.key, pts: snapped });
         wires.push({ net: w.net, page: pr.index, kind: 'direct', id: obj && obj.getState_PrimitiveId ? obj.getState_PrimitiveId() : null, line: flat });
       } catch (e) { note('direct wire failed: ' + w.net + ' :: ' + e); }
     }
     for (const lab of b.labels) {
+      // Re-anchor the planned label to the real pin when the matched symbol's
+      // reported geometry differs from the primitive the EDA actually placed.
+      const realPin = (lab.leg.component.pins || []).find((p) => String(p.number) === String(lab.leg.geomPin.pinNumber || ''))
+        || actualPin.get(lab.leg.component.designator + '|' + String(lab.leg.geomPin.pinNumber || ''));
+      if (realPin) {
+        const plannedPin = pinPos(lab.leg.component, lab.leg.geomPin);
+        const dx = realPin.x - (plannedPin.x + f.ox);
+        const dy = realPin.y - (plannedPin.y + f.oy);
+        if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+          lab.anchor.x += dx; lab.anchor.y += dy;
+          if (lab.stub) for (const p of lab.stub) { p.x += dx; p.y += dy; }
+          lab.reanchored = true;
+        }
+      }
       const ax = lab.anchor.x + f.ox, ay = lab.anchor.y + f.oy;
+      let stubObj = null;
       try {
         if (lab.stub) {
           const flat = [];
           const pts = [];
           for (const p of lab.stub) { flat.push(p.x + f.ox, p.y + f.oy); pts.push([p.x + f.ox, p.y + f.oy]); }
-          await createWireSafe(pr.index, '', flat);
+          stubObj = await createWireSafe(pr.index, '', flat);
           plannedWires.push({ net: lab.leg.net, kind: 'label_stub', page: pr.index, block: b.key, pts });
         }
         const info = await eda.dmt_Schematic.getCurrentSchematicInfo();
         const pinfo = await eda.dmt_Schematic.getCurrentSchematicPageInfo();
         const res = await eda.sch_SourcePrimitiveAttribute.addNetLabel({
           projectId: info.parentProjectUuid, schematicName: info.name, pageName: pinfo.name,
-          net: lab.leg.net, x: ax, y: ay, rotation: lab.rotation, mirror: false,
+          net: lab.leg.net, x: ax, y: ay, rotation: lab.labelRotation != null ? lab.labelRotation : lab.rotation, mirror: !!lab.mirror,
         });
         if (!res || !res.ok) throw new Error('label rejected: ' + JSON.stringify(res && res.error));
         const labelId = res.value && (res.value.primitiveId || res.value);
@@ -2002,8 +2645,18 @@ for (const pr of pageResults) {
         if (!labelBBox || (Number(labelBBox.maxX) - Number(labelBBox.minX) < 1 && Number(labelBBox.maxY) - Number(labelBBox.minY) < 1)) {
           labelBBox = null; // net-label primitives can report a 0 bbox; use the planned lane box
         }
-        ports.push({ net: lab.leg.net, page: pr.index, block: b.key, ref: lab.leg.component.designator, pin: lab.leg.geomPin.pinNumber, x: ax, y: ay, rotation: lab.rotation, id: labelId, bbox: labelBBox, plannedBox: lab.box });
-      } catch (e) { note('net label failed: ' + lab.leg.net + ' :: ' + e); }
+        ports.push({ net: lab.leg.net, page: pr.index, block: b.key, ref: lab.leg.component.designator, pin: lab.leg.geomPin.pinNumber, x: ax, y: ay, rotation: lab.rotation, label_rotation: lab.labelRotation != null ? lab.labelRotation : lab.rotation, mirror: !!lab.mirror, id: labelId, bbox: labelBBox, plannedBox: lab.box });
+      } catch (e) {
+        // A stub without its label would silently attach to whatever net it
+        // touches, so remove it when the label cannot be created.
+        if (stubObj) {
+          try {
+            const sid = stubObj.getState_PrimitiveId ? stubObj.getState_PrimitiveId() : null;
+            if (sid) await eda.sch_PrimitiveWire.delete([sid]);
+          } catch (delErr) { note('orphan stub delete failed: ' + lab.leg.net + ' :: ' + delErr); }
+        }
+        note('net label failed: ' + lab.leg.net + ' :: ' + e);
+      }
     }
   }
   // Power / ground flags on every power pin.
@@ -2065,6 +2718,7 @@ const validation = {
 };
 const frameContainment = [];
 const frameValidation = { ok: true, pages: [], missing: [], extra: [], overlaps: [], unframed: [], outsidePage: [] };
+const frameTitleValidation = { ok: true, items: [], missing: [], outside: [], overlaps: [], font_problems: [] };
 const frameRectsByPage = new Map();
 for (const pr of pageResults) frameRectsByPage.set(pr.name, pr.frames);
 const frameBoxOf = (rec) => rec && rec.left != null
@@ -2118,7 +2772,10 @@ for (const pr of pageResults) {
       const inPage = boxInside(box, { minX: 2, maxX: PAGE_W - 2, minY: 2, maxY: PAGE_H - 2 }, 0);
       inside.push({ ref: c.designator, inside: inFrame, bbox: box });
       frameContainment.push({ page: pr.name, kind: 'component', block: f.block.key, ref: c.designator, inside: inFrame && inPage, bbox: box });
-      if (!inFrame || !inPage) validation.clippedComponents.push({ ref: c.designator, page: pr.name, block: f.block.key, insideBlock: inFrame, insidePage: inPage, bbox: box, frame: frameBox });
+      if (!inFrame || !inPage) {
+        validation.clippedComponents.push({ ref: c.designator, page: pr.name, block: f.block.key, insideBlock: inFrame, insidePage: inPage, bbox: box, frame: frameBox });
+        frameValidation.unframed.push({ page: pr.name, kind: 'component', ref: c.designator, block: f.block.key });
+      }
     }
     validation.frames.push({
       page: pr.name, key: f.block.key,
@@ -2154,6 +2811,32 @@ for (const pr of pageResults) {
     frameContainment.push({ page: pr.name, kind: 'no_connect', block: nc.block, ref: nc.ref, pin: nc.pin, inside, x: nc.x, y: nc.y });
     if (!inside) frameValidation.unframed.push({ page: pr.name, kind: 'no_connect', ref: nc.ref, pin: nc.pin });
   }
+  // Each block title must be inside its own frame with a visible padding and
+  // must not touch a component / label / flag of the same block.
+  for (const f of pr.frames) {
+    const rec = frameTitles.find((t) => t.page === pr.name && t.key === f.block.key);
+    const fb = boxForBlock(f.block.key);
+    const item = {
+      page: pr.name, key: f.block.key, text: f.block.title,
+      font: rec ? rec.font : null, bbox: rec ? rec.bbox : null,
+      inside: false, overlaps: [], font_ok: false, ok: false,
+    };
+    if (!rec || !rec.bbox) {
+      frameTitleValidation.missing.push({ page: pr.name, key: f.block.key });
+    } else {
+      item.inside = !!fb
+        && rec.bbox.minX >= fb.minX + TITLE_MIN_PAD && rec.bbox.maxX <= fb.maxX - TITLE_MIN_PAD
+        && rec.bbox.minY >= fb.minY + TITLE_MIN_PAD && rec.bbox.maxY <= fb.maxY - TITLE_MIN_PAD;
+      const boxes = frameContainment.filter((x) => x.page === pr.name && x.block === f.block.key && x.bbox);
+      item.overlaps = boxes.filter((x) => boxesOverlap(rec.bbox, x.bbox, 1)).map((x) => ({ kind: x.kind, ref: x.ref || null, net: x.net || null }));
+      item.font_ok = rec.font >= TITLE_FONT_MIN && rec.font <= TITLE_FONT_MAX;
+      item.ok = item.inside && !item.overlaps.length && item.font_ok;
+      if (!item.inside) frameTitleValidation.outside.push({ page: pr.name, key: f.block.key, bbox: rec.bbox, frame: fb });
+      if (item.overlaps.length) frameTitleValidation.overlaps.push({ page: pr.name, key: f.block.key, overlaps: item.overlaps });
+      if (!item.font_ok) frameTitleValidation.font_problems.push({ page: pr.name, key: f.block.key, font: rec.font });
+    }
+    frameTitleValidation.items.push(item);
+  }
   frameValidation.pages.push({
     page: pr.name,
     planned_frames: pr.frames.length,
@@ -2172,7 +2855,14 @@ for (const pr of pageResults) {
   try { await eda.dmt_EditorControl.openDocument(pr.uuid); await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 60000 }); allWires = await eda.sch_PrimitiveWire.getAll(); } catch (e) { note('wire readback failed: ' + e); }
   validation.wiresReadback = (validation.wiresReadback || 0) + (allWires || []).length;
 }
-frameValidation.ok = !frameValidation.missing.length && !frameValidation.extra.length && !frameValidation.overlaps.length && !frameValidation.unframed.length && !frameValidation.outsidePage.length;
+frameTitleValidation.ok = frameTitleValidation.items.length > 0
+  && !frameTitleValidation.missing.length
+  && !frameTitleValidation.outside.length
+  && !frameTitleValidation.overlaps.length
+  && !frameTitleValidation.font_problems.length;
+frameValidation.titles = frameTitleValidation;
+frameValidation.ok = !frameValidation.missing.length && !frameValidation.extra.length && !frameValidation.overlaps.length && !frameValidation.unframed.length && !frameValidation.outsidePage.length && frameTitleValidation.ok;
+validation.frameTitles = frameTitleValidation;
 validation.frameReadback = frameValidation;
 validation.frameContainment = frameContainment;
 // Planned segment audit: duplicates (same geometry twice) and crossings.
@@ -2434,6 +3124,17 @@ return {
         left: r1(rec ? rec.left : f.minX), top: r1(rec ? rec.top : f.maxY),
         width: r1(rec ? rec.width : f.width), height: r1(rec ? rec.height : f.height),
         content: { width: r1(boxW(f.block.content)), height: r1(boxH(f.block.content)) },
+        content_box: { minX: r1(f.block.content.minX), minY: r1(f.block.content.minY), maxX: r1(f.block.content.maxX), maxY: r1(f.block.content.maxY) },
+        offset: { x: r1(f.ox || 0), y: r1(f.oy || 0) },
+        frame_width: r1(f.width), frame_height: r1(f.height),
+        components_local: f.block.components.filter((c) => !c.failed).map((c) => ({
+          ref: c.designator, bx: r1(c.bx), by: r1(c.by), w: r1(c.w), h: r1(c.h),
+          bb: c.bb ? { minX: r1(c.bb.minX), minY: r1(c.bb.minY), maxX: r1(c.bb.maxX), maxY: r1(c.bb.maxY) } : null,
+          finalX: r1(c.finalX), finalY: r1(c.finalY),
+        })),
+        title_font: (frameTitles.find((t) => t.page === pr.name && t.key === f.block.key) || {}).font || TITLE_FONT,
+        title_bbox: (frameTitles.find((t) => t.page === pr.name && t.key === f.block.key) || {}).bbox || null,
+        title_inside: (frameTitles.find((t) => t.page === pr.name && t.key === f.block.key) || {}).inside === true,
         refs: f.block.components.filter((c) => !c.failed).map((c) => c.designator),
         frame_readback: !!rec,
       };
@@ -2454,12 +3155,26 @@ return {
   bomQtyTotal: BOM.reduce((a, c) => a + Number(c.qty || 1), 0),
   ports: ports.length,
   labels: ports.length,
+  labelPlan: activeBlocks.flatMap((b) => b.labels.map((l) => ({
+    net: l.leg.net, block: b.key, ref: l.leg.component.designator,
+    pin: String(l.leg.geomPin.pinNumber || ''),
+    side: pinSideOf(l.leg.component, l.leg.geomPin),
+    page: l.leg.component.page,
+    rotation: l.rotation, label_rotation: l.labelRotation != null ? l.labelRotation : l.rotation,
+    mirror: !!l.mirror, dist: l.dist, lat: l.lat,
+    at_pin: !l.dist || !!l.overlap,
+    reject: l.reject || null,
+    anchor: { x: r1(l.anchor.x), y: r1(l.anchor.y) },
+    box: l.box ? { minX: r1(l.box.minX), minY: r1(l.box.minY), maxX: r1(l.box.maxX), maxY: r1(l.box.maxY) } : null,
+    stub: l.stub ? l.stub.map((p) => ({ x: r1(p.x), y: r1(p.y) })) : null,
+  }))),
   powerFlags: powerFlags.length,
   wires: plannedWires.length,
   plannedWires,
   frameRects,
   framePlan,
   frameReadback,
+  frameTitles,
   frameValidation,
   frameContainment,
   connectivity: {
