@@ -173,3 +173,47 @@ def test_label_placement_falls_back_to_block_counts_without_detail() -> None:
     assert report["labels"] == 5
     assert report["at_pin_count"] == 2
     assert report["source"] == "labelsByBlock"
+
+
+def test_label_placement_flags_a_planned_label_that_was_not_created() -> None:
+    # The plan can list a label while addNetLabel (or its stub wire) failed; the
+    # build must not claim the label exists in that case.
+    report = eda_schematic.label_placement_report(
+        {
+            "labelPlan": [
+                {"net": "DS1302_SCLK", "ref": "U1", "pin": "16", "block": "MCU", "dist": 10,
+                 "at_pin": False, "created": False, "error": "wire failed"},
+                {"net": "DS1302_IO", "ref": "U1", "pin": "17", "block": "MCU", "dist": 10,
+                 "at_pin": False, "created": True, "connection": "stub+label"},
+            ],
+            "connectivity": {"labelConflicts": []},
+        }
+    )
+    assert report["ok"] is False
+    assert report["at_pin_count"] == 0
+    assert report["created_count"] == 1
+    assert report["not_created"][0]["net"] == "DS1302_SCLK"
+    assert report["not_created"][0]["error"] == "wire failed"
+
+
+def test_manifest_exposes_label_creation_failures() -> None:
+    report = eda_schematic.label_placement_report(
+        {
+            "labelPlan": [
+                {"net": "A", "ref": "U1", "pin": "1", "block": "MCU", "dist": 10,
+                 "at_pin": False, "created": False, "error": "label rejected"},
+            ],
+            "connectivity": {"labelConflicts": []},
+        }
+    )
+    manifest = eda_schematic._build_manifest(
+        {"product": "JLCEDA Pro"},
+        Path("x.eprj3"),
+        _manifest_value(labelCreationFailures=[{"net": "A", "ref": "U1", "pin": "1", "error": "label rejected"}]),
+        [{"name": "P1", "blocks": []}],
+        [],
+        {"title": "Demo"},
+        label_placement=report,
+    )
+    assert manifest["label_placement"]["not_created"][0]["net"] == "A"
+    assert manifest["label_creation_failures"][0]["error"] == "label rejected"

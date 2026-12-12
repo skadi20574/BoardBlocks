@@ -819,6 +819,7 @@ def label_placement_report(value: dict[str, Any]) -> dict[str, Any]:
             dist = item.get("dist")
             overlap = bool(item.get("overlap"))
             at_pin = bool(item.get("at_pin")) or overlap or not dist
+            created = item.get("created") is not False
             rows.append(
                 {
                     "net": item.get("net"),
@@ -830,6 +831,9 @@ def label_placement_report(value: dict[str, Any]) -> dict[str, Any]:
                     "rotation": item.get("rotation"),
                     "dist": dist,
                     "at_pin": at_pin,
+                    "created": created,
+                    "connection": item.get("connection"),
+                    "error": item.get("error"),
                 }
             )
         source = "labelPlan"
@@ -851,24 +855,30 @@ def label_placement_report(value: dict[str, Any]) -> dict[str, Any]:
                         "rotation": None,
                         "dist": 0 if index < at_pin else None,
                         "at_pin": index < at_pin,
+                        "created": True,
+                        "connection": None,
+                        "error": None,
                     }
                 )
         source = "labelsByBlock"
     at_pin = [row for row in rows if row["at_pin"]]
+    not_created = [row for row in rows if not row["created"]]
     distances = [row["dist"] for row in rows if isinstance(row.get("dist"), (int, float)) and row["dist"]]
     return {
         "schema": "boardblocks/eda-label-placement/v1",
-        "ok": not at_pin and not conflicts,
+        "ok": not at_pin and not not_created and not conflicts,
         "source": source,
         "labels": len(rows),
+        "created_count": len(rows) - len(not_created),
         "at_pin_count": len(at_pin),
         "at_pin": at_pin,
+        "not_created": not_created,
         "conflicts": conflicts,
         "min_distance": min(distances) if distances else None,
         "by_block": connectivity.get("labelsByBlock") or [],
         "note": (
-            "Every net label must sit at least one grid step away from its pin on a wire stub; "
-            "a label parked on the pin is reported here instead of being hidden."
+            "Every net label must sit at least one grid step away from its pin on a wire stub and "
+            "must really be created (a failed addNetLabel is reported as not_created, never hidden)."
         ),
     }
 
@@ -991,6 +1001,7 @@ def _build_manifest(
         "preflight": preflight or {},
         "testpoint_pins": testpoint_pins or {},
         "label_placement": label_placement or {},
+        "label_creation_failures": value.get("labelCreationFailures") or [],
         "electrical_pass": bool(electrical_pass) if electrical_pass is not None else bool(value.get("netCheck", {}).get("pass")),
         "components": value.get("placement") or [],
         "missing": value.get("missing") or [],
@@ -1320,6 +1331,7 @@ def build(
         "erc_summary": erc_summary,
         "testpoint_pins": testpoint_pins,
         "label_placement": label_placement,
+        "label_creation_failures": value.get("labelCreationFailures") or [],
         "no_connect": value.get("noConnect") or [],
         "units": value.get("units") or [],
         "frames": value.get("frameRects") or [],
@@ -1380,6 +1392,16 @@ def build(
             "detail": (
                 "One or more design pins do not exist on the matched library symbol; "
                 "the build cannot claim electrical pass."
+            ),
+        }
+    if label_placement.get("not_created"):
+        return {
+            **base,
+            "ok": False,
+            "error": "LABEL_NOT_CONNECTED",
+            "detail": (
+                "A planned net label was never created (or its stub could not be created), so the "
+                "pin is not connected even though the label plan lists it."
             ),
         }
     net_blocked = (not net_check.get("pass")) and not (allow_conflicts and net_conflicts)

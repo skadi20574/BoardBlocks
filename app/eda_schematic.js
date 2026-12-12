@@ -1652,7 +1652,7 @@ function planBlockLabels(b, legs) {
           if (stubSegs.some((o) => segTouch(seg, o))) { bad = 'stub_stub'; break; }
         }
         if (bad) { reject[bad]++; continue; }
-        placed = { leg, anchor, rotation: rot, labelRotation, mirror, box, dist, lat, stub: pts };
+        placed = { leg, anchor, rotation: rot, labelRotation, mirror, side, box, dist, lat, stub: pts };
         break;
       }
       if (placed) break;
@@ -1660,7 +1660,7 @@ function planBlockLabels(b, legs) {
     if (!placed) {
       const anchor = { x: pin.x, y: pin.y };
       const box = labelBox(anchor.x, anchor.y, leg.net, rot);
-      placed = { leg, anchor, rotation: rot, labelRotation, mirror, box, dist: 0, lat: 0, stub: null, overlap: true, reject };
+      placed = { leg, anchor, rotation: rot, labelRotation, mirror, side, box, dist: 0, lat: 0, stub: null, overlap: true, reject };
     }
     placedBoxes.push(placed.box);
     if (placed.stub) {
@@ -2551,7 +2551,15 @@ async function createWireSafe(pageIndex, net, flat) {
   if (flat.length < 4) return null;
   let lastErr = null;
   for (let k = 0; k < 3; k++) {
-    try { return await eda.sch_PrimitiveWire.create(flat, net); } catch (e) {
+    try {
+      const obj = await eda.sch_PrimitiveWire.create(flat, net);
+      // The label is attached immediately after its stub is created.  Let the
+      // document settle so the stub really exists in the model first, otherwise
+      // a slow commit leaves the label floating (net_check then reports the
+      // pin as unconnected even though the plan says the label exists).
+      await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 }).catch(() => null);
+      return obj;
+    } catch (e) {
       lastErr = e;
       await new Promise((r) => eda.sys_Timer.setTimeoutTimer('wr' + k + '-' + Date.now(), 300, r));
       await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 }).catch(() => null);
@@ -2618,45 +2626,101 @@ for (const pr of pageResults) {
         const dy = realPin.y - (plannedPin.y + f.oy);
         if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
           lab.anchor.x += dx; lab.anchor.y += dy;
-          if (lab.stub) for (const p of lab.stub) { p.x += dx; p.y += dy; }
+          if (lab.stub) {
+            // The stub's last point *is* the label anchor object; shifting the
+            // anchor and then every point moved that endpoint twice, leaving
+            // the label detached from its stub by (dx,dy).
+            for (const p of lab.stub) {
+              if (p === lab.anchor) continue;
+              p.x += dx; p.y += dy;
+            }
+            const last = lab.stub[lab.stub.length - 1];
+            last.x = lab.anchor.x; last.y = lab.anchor.y;
+          }
           lab.reanchored = true;
+          note('label reanchored: ' + lab.leg.net + ' ' + lab.leg.component.designator + '.' + lab.leg.geomPin.pinNumber + ' by ' + r1(dx) + ',' + r1(dy));
         }
       }
-      const ax = lab.anchor.x + f.ox, ay = lab.anchor.y + f.oy;
+      let ax = lab.anchor.x + f.ox, ay = lab.anchor.y + f.oy;
       let stubObj = null;
-      try {
-        if (lab.stub) {
-          const flat = [];
-          const pts = [];
-          for (const p of lab.stub) { flat.push(p.x + f.ox, p.y + f.oy); pts.push([p.x + f.ox, p.y + f.oy]); }
-          stubObj = await createWireSafe(pr.index, '', flat);
-          plannedWires.push({ net: lab.leg.net, kind: 'label_stub', page: pr.index, block: b.key, pts });
+      lab.created = false;
+      lab.error = null;
+      let created = false;
+      let lastErr = null;
+      for (let attempt = 0; attempt < 3 && !created; attempt++) {
+        let stubPts = null;
+        try {
+          if (lab.stub) {
+            if (attempt > 0) {
+              // Self-healing retry: ignore the planned lane geometry and build
+              // one straight stub outward from the *real* pin, then put the
+              // label on its endpoint.  This recovers a label that failed
+              // because its planned stub no longer matched the placed symbol.
+              const rp = (lab.leg.component.pins || []).find((p) => String(p.number) === String(lab.leg.geomPin.pinNumber || ''));
+              if (rp) {
+                const dirs = { left: [-1, 0], right: [1, 0], top: [0, 1], bottom: [0, -1] };
+                const dir = dirs[lab.side] || [1, 0];
+                const ex = rp.x + dir[0] * 10, ey = rp.y + dir[1] * 10;
+                ax = ex; ay = ey;
+                stubPts = [[rp.x, rp.y], [ex, ey]];
+              }
+            }
+            if (!stubPts) {
+              stubPts = [];
+              for (const p of lab.stub) stubPts.push([p.x + f.ox, p.y + f.oy]);
+            }
+            const flat = [];
+            for (const p of stubPts) flat.push(p[0], p[1]);
+            stubObj = await createWireSafe(pr.index, '', flat);
+            // Hard invariant: the stub must start on the real pin and end on
+            // the label anchor.  A mismatch here is exactly the silent-floating
+            // label bug (net_check then reports the pin as unconnected).
+            const first = stubPts[0];
+            const last = stubPts[stubPts.length - 1];
+            if (Math.abs(last[0] - ax) > 0.6 || Math.abs(last[1] - ay) > 0.6) {
+              throw new Error('label anchor is not on its stub endpoint');
+            }
+            const realPin = (lab.leg.component.pins || []).find((p) => String(p.number) === String(lab.leg.geomPin.pinNumber || ''));
+            if (realPin && (Math.abs(first[0] - realPin.x) > 0.6 || Math.abs(first[1] - realPin.y) > 0.6)) {
+              throw new Error('stub start is not on the real pin');
+            }
+          }
+          const info = await eda.dmt_Schematic.getCurrentSchematicInfo();
+          const pinfo = await eda.dmt_Schematic.getCurrentSchematicPageInfo();
+          const res = await eda.sch_SourcePrimitiveAttribute.addNetLabel({
+            projectId: info.parentProjectUuid, schematicName: info.name, pageName: pinfo.name,
+            net: lab.leg.net, x: ax, y: ay, rotation: lab.labelRotation != null ? lab.labelRotation : lab.rotation, mirror: !!lab.mirror,
+          });
+          if (!res || !res.ok) throw new Error('label rejected: ' + JSON.stringify(res && res.error));
+          const labelId = res.value && (res.value.primitiveId || res.value);
+          let labelBBox = null;
+          try { if (labelId) labelBBox = await eda.sch_Primitive.getPrimitivesBBox([labelId]); } catch (e) { note('label bbox failed: ' + lab.leg.net + ' :: ' + e); }
+          if (!labelBBox || (Number(labelBBox.maxX) - Number(labelBBox.minX) < 1 && Number(labelBBox.maxY) - Number(labelBBox.minY) < 1)) {
+            labelBBox = null; // net-label primitives can report a 0 bbox; use the planned lane box
+          }
+          if (stubPts) plannedWires.push({ net: lab.leg.net, kind: 'label_stub', page: pr.index, block: b.key, pts: stubPts });
+          ports.push({ net: lab.leg.net, page: pr.index, block: b.key, ref: lab.leg.component.designator, pin: lab.leg.geomPin.pinNumber, x: ax, y: ay, rotation: lab.rotation, label_rotation: lab.labelRotation != null ? lab.labelRotation : lab.rotation, mirror: !!lab.mirror, id: labelId, bbox: labelBBox, plannedBox: lab.box, stub: !!stubPts });
+          lab.created = true;
+          lab.labelId = labelId;
+          lab.connection = stubPts ? 'stub+label' : 'label_at_pin';
+          created = true;
+        } catch (e) {
+          lastErr = e;
+          lab.error = String(e);
+          // A stub without its label would silently attach to whatever net it
+          // touches, so remove it when the label cannot be created.
+          if (stubObj) {
+            try {
+              const sid = stubObj.getState_PrimitiveId ? stubObj.getState_PrimitiveId() : null;
+              if (sid) await eda.sch_PrimitiveWire.delete([sid]);
+            } catch (delErr) { note('orphan stub delete failed: ' + lab.leg.net + ' :: ' + delErr); }
+            stubObj = null;
+          }
+          await sleep(250);
+          await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 }).catch(() => null);
         }
-        const info = await eda.dmt_Schematic.getCurrentSchematicInfo();
-        const pinfo = await eda.dmt_Schematic.getCurrentSchematicPageInfo();
-        const res = await eda.sch_SourcePrimitiveAttribute.addNetLabel({
-          projectId: info.parentProjectUuid, schematicName: info.name, pageName: pinfo.name,
-          net: lab.leg.net, x: ax, y: ay, rotation: lab.labelRotation != null ? lab.labelRotation : lab.rotation, mirror: !!lab.mirror,
-        });
-        if (!res || !res.ok) throw new Error('label rejected: ' + JSON.stringify(res && res.error));
-        const labelId = res.value && (res.value.primitiveId || res.value);
-        let labelBBox = null;
-        try { if (labelId) labelBBox = await eda.sch_Primitive.getPrimitivesBBox([labelId]); } catch (e) { note('label bbox failed: ' + lab.leg.net + ' :: ' + e); }
-        if (!labelBBox || (Number(labelBBox.maxX) - Number(labelBBox.minX) < 1 && Number(labelBBox.maxY) - Number(labelBBox.minY) < 1)) {
-          labelBBox = null; // net-label primitives can report a 0 bbox; use the planned lane box
-        }
-        ports.push({ net: lab.leg.net, page: pr.index, block: b.key, ref: lab.leg.component.designator, pin: lab.leg.geomPin.pinNumber, x: ax, y: ay, rotation: lab.rotation, label_rotation: lab.labelRotation != null ? lab.labelRotation : lab.rotation, mirror: !!lab.mirror, id: labelId, bbox: labelBBox, plannedBox: lab.box });
-      } catch (e) {
-        // A stub without its label would silently attach to whatever net it
-        // touches, so remove it when the label cannot be created.
-        if (stubObj) {
-          try {
-            const sid = stubObj.getState_PrimitiveId ? stubObj.getState_PrimitiveId() : null;
-            if (sid) await eda.sch_PrimitiveWire.delete([sid]);
-          } catch (delErr) { note('orphan stub delete failed: ' + lab.leg.net + ' :: ' + delErr); }
-        }
-        note('net label failed: ' + lab.leg.net + ' :: ' + e);
       }
+      if (!created) note('net label failed: ' + lab.leg.net + ' :: ' + lastErr);
     }
   }
   // Power / ground flags on every power pin.
@@ -3163,11 +3227,21 @@ return {
     rotation: l.rotation, label_rotation: l.labelRotation != null ? l.labelRotation : l.rotation,
     mirror: !!l.mirror, dist: l.dist, lat: l.lat,
     at_pin: !l.dist || !!l.overlap,
+    created: l.created === true,
+    connection: l.connection || null,
+    reanchored: !!l.reanchored,
+    error: l.error || null,
     reject: l.reject || null,
     anchor: { x: r1(l.anchor.x), y: r1(l.anchor.y) },
     box: l.box ? { minX: r1(l.box.minX), minY: r1(l.box.minY), maxX: r1(l.box.maxX), maxY: r1(l.box.maxY) } : null,
     stub: l.stub ? l.stub.map((p) => ({ x: r1(p.x), y: r1(p.y) })) : null,
   }))),
+  labelCreationFailures: activeBlocks.flatMap((b) => b.labels
+    .filter((l) => l.created === false)
+    .map((l) => ({
+      net: l.leg.net, block: b.key, ref: l.leg.component.designator,
+      pin: String(l.leg.geomPin.pinNumber || ''), error: l.error || null,
+    }))),
   powerFlags: powerFlags.length,
   wires: plannedWires.length,
   plannedWires,
