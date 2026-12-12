@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.1.0-alpha.2 — 2026-12-13
+
+### Added / Fixed
+
+- 数据驱动 JLCEDA Pro 原理图生成器收口：
+  - 三套样本全部 PASS：AT89C51RC、STM32F103、RP2040+LCD；
+  - 29/29、22/22、16/16 放置；
+  - 每页 frame/title 全通过，标题字体 11，所有标题在框内；
+  - 网络标签 0 贴脚 / 0 冲突，真实 net_check PASS；
+  - ERC 0/0/0（fatal/error/warn）；
+  - 测试点按实际引用引脚数匹配，支持 2-pin，不再落到 1-pin；
+  - MCU 精确 MPN/LCSC 或用户确认，不自动替换；
+  - fallback 不再默认 LCD/RTC/按键/蜂鸣器/LED；无明确外设返回 `NEEDS_MODEL_PLAN`；
+  - frame/title 使用真实 EDA 回读校验，不再只信 manifest。
+- WebUI：
+  - 顶部 22px 悬浮通知条，不推页面；黄/红/蓝/绿分级，详情展开，X 关闭；
+  - 左侧流程栏可折叠；
+  - 子代理默认折叠，高透明度；展开显示全部文本输出，可单独查看；
+  - MCU 候选直接提交；详情弹窗；底部固定操作按钮；
+  - 模型思考深度 `Max/High/Low/Off`，模型列表读取与切换；
+  - 产物 tab X 删除、阶段产物门禁、EDA 状态实时检测。
+- 测试：56 passed。
+
+### Known limits
+
+- 少量对象不在 10 单位栅格（模块/连接器原生 2.54mm 引脚），ERC 0；
+- 个别网络用标签替代长线，net_check PASS；
+- BOM qty 39 vs placed instances 36（SW1 qty=4 的 spec 只引用 1 个 unit）；
+- 仍无 WebUI 手工编辑原理图、完整 Gerber/PCB。
+
 ## 0.1.0-alpha.1 — 2026-12-11
 
 ### Added

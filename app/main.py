@@ -254,7 +254,7 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="BoardBlocks", version="0.1.0-alpha.1", lifespan=lifespan)
+app = FastAPI(title="BoardBlocks", version="0.1.0-alpha.2", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")
 _TASKS: set[asyncio.Task[Any]] = set()
 
@@ -578,7 +578,7 @@ async def health() -> dict[str, Any]:
     return {
         "ok": True,
         "app": "BoardBlocks",
-        "version": "0.1.0-alpha.1",
+        "version": "0.1.0-alpha.2",
         "eda": eda.health(),
         "eda_mode": status.get("mode"),
         "eda_status": status,
