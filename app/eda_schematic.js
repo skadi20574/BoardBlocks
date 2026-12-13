@@ -96,6 +96,7 @@ function kindOf(c) {
   if (switchWord) return 'switch';
   if (has('\u6d4b\u8bd5\u70b9', '\u6d4b\u8bd5\u73af', 'test point', 'testpoint', '\u710a\u76d8', 'test-point', 'test_th', 'test-th', 'testring', 'test-ring')) return 'testpoint';
   if (has('\u7535\u6c60', 'battery', 'cr2032', '\u94ae\u6263')) return 'battery';
+  if (has('usb-uart', 'usb uart', 'uart bridge', 'ch340', 'ch341', 'cp210', 'ft232', 'ft231')) return 'interface';
   if (has('\u8fde\u63a5\u5668', 'connector', '\u6392\u9488', 'header', 'usb', '\u7aef\u5b50', '\u63d2\u5ea7', '\u5ea7\u5b50')) return 'connector';
   if (has('\u8702\u9e23', 'buzzer', '\u626c\u58f0', '\u5587\u53ed')) return 'buzzer';
   if (has('\u7a33\u538b', 'ldo', 'dc-dc', 'dcdc', '\u7535\u6e90\u82af\u7247', 'regulator', '\u7535\u6e90\u7ba1\u7406')) return 'regulator';
@@ -113,6 +114,7 @@ function baseBlock(kind) {
     case 'led': case 'buzzer': case 'transistor': case 'diode': return 'OUTPUT';
     case 'tvs': case 'fuse': case 'regulator': return 'POWER';
     case 'connector': return 'INTERFACE';
+    case 'interface': return 'INTERFACE';
     case 'battery': return 'INTERFACE';
     case 'testpoint': return 'TEST';
     default: return 'PASSIVE';
@@ -343,6 +345,7 @@ function kindCompatible(kind, row) {
   if (kind === 'rtc' && rk === 'rtc') return true;
   if (kind === 'transistor' && rk === 'transistor') return true;
   if (kind === 'led' && rk === 'led') return true;
+  if (kind === 'interface' && (rk === 'interface' || rk === 'connector' || rk === 'other')) return true;
   return false;
 }
 
@@ -379,6 +382,7 @@ function queriesFor(c, kind) {
     diode: ['diode ' + pkg, 'small signal diode ' + pkg, 'switching diode'],
     fuse: ['fuse ' + pkg, 'resettable fuse ' + pkg, 'PTC fuse ' + pkg],
     connector: ['connector ' + pkg, 'header ' + pkg, 'USB-C 16P', '2x5 排针 2.54mm'],
+    interface: [mpn, 'USB-UART bridge ' + pkg, 'USB to serial ' + pkg, 'USB bridge IC'],
     battery: ['CR2032 battery holder', 'battery holder'],
     testpoint: ['test point', 'test pad'],
     buzzer: ['buzzer 5V', 'active buzzer'],
@@ -545,13 +549,25 @@ function rankMcuCandidates(c, rows) {
   return out.slice(0, 8);
 }
 
+const PIN_ALIASES = {
+  CATHODE: ['K', 'C', 'CATHODE'], ANODE: ['A', 'ANODE'],
+  SOURCE: ['S', 'SOURCE'], GATE: ['G', 'GATE'], DRAIN: ['D', 'DRAIN'],
+  'UD+': ['D+', 'DP', 'USB_DP'], 'UD-': ['D-', 'DN', 'USB_DN'],
+  'P3.0': ['P3.0', 'RXD/P3.0'], 'P3.1': ['P3.1', 'TXD/P3.1'],
+};
 function pinTokenCovered(pins, token) {
   const t = String(token == null ? '' : token);
+  const raw = t.trim().toUpperCase();
   const tn = norm(t);
-  const polarity = tn === 'c' ? ['k', 'cathode'] : tn === 'k' ? ['c', 'cathode'] : [];
-  return (pins || []).some((p) => String(p.pinNumber || '') === t
-    || norm(p.pinName) === tn
-    || (polarity.length && polarity.includes(norm(p.pinName))));
+  const aliases = (PIN_ALIASES[raw] || []).map((x) => String(x).toUpperCase());
+  return (pins || []).some((p) => {
+    const pn = String(p.pinName || '').trim().toUpperCase();
+    return String(p.pinNumber || '') === t
+      || pn === raw
+      || aliases.includes(pn)
+      || pn.includes(raw)
+      || norm(p.pinName).includes(tn);
+  });
 }
 
 // How many pins a symbol must actually expose for this component.  A part is
@@ -794,7 +810,9 @@ for (const net of NETS) {
   const list = [];
   for (const p of (net.pins || [])) {
     const raw = String(p || '');
-    const ix = raw.lastIndexOf('.');
+    // Pin names may contain dots (P3.0, P1.1).  The first dot separates the
+    // component ref from the complete pin token.
+    const ix = raw.indexOf('.');
     if (ix < 0) continue;
     const ref = raw.slice(0, ix).trim();
     const pin = raw.slice(ix + 1).trim();
@@ -891,18 +909,39 @@ for (const c of BOM) {
 }
 
 // Symbol pin lookup / side detection (block-local geometry helpers).
+function connectorOrdinalPin(c, token) {
+  // A generic connector often exposes only numeric pins (1/2/3), while the
+  // design netlist uses functional names (VCC/GND/AOUT, D+/D-, ...).  The
+  // physical pin order is supplied by the connector datasheet; for a symbol
+  // with numeric pins, use the stable order of the design references as the
+  // ordinal mapping.  This is a fallback, never a ref/MPN table.
+  if (!c || c.kind !== 'connector' || !c.geom || !Array.isArray(c.geom.pins)) return null;
+  const pins = c.geom.pins.filter((p) => /^\d+$/.test(String(p.pinNumber || p.pinName || '').trim()));
+  if (!pins.length || pins.length !== c.geom.pins.length) return null;
+  const tokens = refPinTokens.get(c.ref) || [];
+  const idx = tokens.findIndex((x) => norm(x) === norm(token));
+  if (idx < 0 || idx >= pins.length) return null;
+  return pins.sort((a, b) => Number(a.pinNumber || a.pinName) - Number(b.pinNumber || b.pinName))[idx] || null;
+}
 function geomPinForToken(c, token) {
   if (!c.geom || !Array.isArray(c.geom.pins)) return null;
   const t = String(token == null ? '' : token).trim();
   const tn = norm(t);
   // Polarity aliases: diode symbols use either A/K or A/C (anode/cathode).
   // This is a pin-name alias, not a ref/MPN table.
-  const polarity = tn === 'c' ? ['k', 'cathode'] : tn === 'k' ? ['c', 'cathode'] : [];
+  const polarity = tn === 'c' ? ['K', 'CATHODE'] : tn === 'k' ? ['C', 'CATHODE'] : [];
+  const raw = t.toUpperCase();
+  const aliases = (PIN_ALIASES[raw] || []).map((x) => String(x).toUpperCase());
   return c.geom.pins.find((p) => String(p.pinNumber || '') === t)
-    || c.geom.pins.find((p) => norm(p.pinName) === tn)
+    // Compare raw names first: norm('D+') === norm('D-') === 'd', which would
+    // otherwise place the USB_DN label on CH340C D+ and split USB_DP/DN.
+    || c.geom.pins.find((p) => String(p.pinName || '').trim().toUpperCase() === raw)
     || c.geom.pins.find((p) => norm(p.pinNumber) === tn)
-    || (polarity.length && c.geom.pins.find((p) => polarity.includes(norm(p.pinName))))
+    || (polarity.length && c.geom.pins.find((p) => polarity.includes(String(p.pinName || '').trim().toUpperCase())))
+    || c.geom.pins.find((p) => aliases.includes(String(p.pinName || '').trim().toUpperCase()))
+    || c.geom.pins.find((p) => norm(p.pinName).includes(tn) && tn.length >= 2)
     || c.geom.pins.find((p) => norm(p.pinName).startsWith(tn) && tn.length >= 2)
+    || connectorOrdinalPin(c, token)
     || null;
 }
 function pinOffset(c, gp) {

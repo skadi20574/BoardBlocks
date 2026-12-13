@@ -1533,6 +1533,27 @@ def _apply_eda_result(
             stage="schematic",
         )
     else:
+        # EDA may have produced a real partial SVG before failing. Surface it
+        # as a clearly-labelled partial EDA page, never as a final/pass image.
+        partial_artifacts = []
+        for idx, page in enumerate(eda_result.get("pages") or []):
+            svg = page.get("svg")
+            if not svg:
+                continue
+            aid = "eda_partial_svg" if idx == 0 else f"eda_partial_p{idx + 1}_svg"
+            fname = "eda_partial.svg" if idx == 0 else f"eda_partial_p{idx + 1}.svg"
+            partial_artifacts.append(
+                _artifact(
+                    aid,
+                    fname,
+                    "svg",
+                    svg,
+                    f"真实 EDA 失败前导出的部分页面：{page.get('name')}；不是最终图，不能视为 PASS。",
+                    file=str(page.get("svg_path") or ""),
+                )
+            )
+        if partial_artifacts:
+            schematic[0:0] = partial_artifacts
         schematic.append(
             _artifact(
                 "eda_error",

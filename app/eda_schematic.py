@@ -374,7 +374,10 @@ def preflight_netlist(spec: dict[str, Any]) -> dict[str, Any]:
         count = 0
         for raw in net.get("pins") or []:
             text = str(raw or "").strip()
-            ref, sep, pin = text.rpartition(".")
+            # Pin names may themselves contain a dot (P3.0, P1.1).  Split at
+            # the first dot: ref is before it, the whole remaining token is
+            # the pin name.  rpartition() would turn U1.P3.0 into ref U1.P3.
+            ref, sep, pin = text.partition(".")
             ref, pin = ref.strip(), pin.strip()
             if not sep or not ref or not pin:
                 invalid.append({"net": name, "pin": text, "reason": "expected REF.PIN"})
