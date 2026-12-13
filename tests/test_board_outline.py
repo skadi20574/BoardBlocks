@@ -34,6 +34,22 @@ def test_corner_radius_is_clamped_and_reported() -> None:
     assert "CORNER_RADIUS_TOO_LARGE" in parsed["warnings"]
 
 
+def test_dxf_lwpolyline_round_trip() -> None:
+    dxf = "\n".join([
+        "0", "SECTION", "2", "ENTITIES",
+        "0", "LWPOLYLINE", "90", "4", "70", "1",
+        "10", "0", "20", "0", "10", "50", "20", "0",
+        "10", "50", "20", "40", "10", "0", "20", "40",
+        "0", "ENDSEC", "0", "EOF", "",
+    ])
+    parsed = board_outline.parse_dxf(dxf)
+    assert parsed["ok"] is True
+    assert parsed["geometry"]["shape"] == "polygon"
+    assert parsed["geometry"]["width"] == 50
+    assert parsed["geometry"]["height"] == 40
+    assert parsed["geometry"]["points"][0] == parsed["geometry"]["points"][-1]
+
+
 def test_normalize_outline_requires_positive_geometry() -> None:
     assert board_outline.normalize_outline(None) is None
     assert board_outline.normalize_outline({"geometry": {"width": 0, "height": 50}}) is None

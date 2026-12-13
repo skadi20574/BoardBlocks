@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Str
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import agent, board_outline, custom_part, eda, eda_library, eda_pcb, eda_schematic, prompts, providers, runtime, streaming, tools_web
+from . import agent, board_outline, custom_part, eda, eda_library, eda_pcb, eda_schematic, pcb_quality, prompts, providers, runtime, streaming, tools_web
 from .demo import STAGES, build_artifacts, now_iso
 from .store import (
     create_folder,
@@ -1198,12 +1198,32 @@ async def _build_pcb_task(project_id: str) -> None:
             board["corner_radius"] = outline["geometry"].get("corner_radius") or 0
             spec["board"] = board
         result = await asyncio.to_thread(eda_pcb.build, project_id, spec)
+        try:
+            outline_now = board_outline.normalize_outline((get_project(project_id) or live).get("board_outline"))
+            quality = pcb_quality.evaluate(
+                result.get("positions") or [],
+                board=result.get("board") or {},
+                outline=outline_now or {},
+                tracks=int(result.get("tracks") or 0),
+                vias=int(result.get("vias") or 0),
+                teardrops=int(result.get("teardrops") or 0),
+                pours=int(result.get("pours") or 0),
+                drc_count=int(result.get("drc_count") or 0),
+                routed_nets=len(result.get("routed_nets") or []),
+                total_nets=len(result.get("routed_nets") or []) + len(result.get("failed_nets") or []),
+            )
+            result["quality"] = quality
+        except Exception:
+            quality = None
         live = get_project(project_id) or live
         artifacts = live.setdefault("artifacts", {})
         pcb_artifacts = artifacts.setdefault("pcb", [])
         pcb_artifacts[:] = []
         pcb_artifacts.append(_artifact("pcb_manifest", "pcb_manifest.json", "json", result, "真实嘉立创 EDA PCB：布局、布线、铺铜、过孔、DRC。"))
         pcb_artifacts.append(_artifact("pcb_drc", "pcb_drc.json", "json", result.get("drc") or {}, "真实 PCB DRC（checkDetailed）。"))
+        if quality:
+            pcb_artifacts.append(_artifact("pcb_quality", "pcb_quality.json", "json", quality,
+                                           "PCB 设计质量评分：接口靠边、朝向、去耦、测试点、机械、布线/铺铜/泪滴/DRC。"))
         if result.get("preview"):
             pcb_artifacts.append(_artifact("pcb_preview", "pcb.png", "image", result["preview"], "真实嘉立创 EDA PCB 渲染预览。", file=result["preview"]))
         if result.get("pdf"):
@@ -1289,6 +1309,42 @@ async def upload_board_outline(project_id: str, file: UploadFile = File(...)) ->
     _set_outline_artifacts(project, parsed)
     save_project(project)
     return {"ok": bool(parsed.get("ok")), "board_outline": parsed, "project": _with_runtime(project)}
+
+
+@app.post("/api/projects/{project_id}/board-outline/custom")
+async def custom_board_outline(project_id: str, data: dict[str, Any]) -> dict[str, Any]:
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    geometry = (data or {}).get("geometry") if isinstance(data, dict) else None
+    points = geometry.get("points") if isinstance(geometry, dict) else None
+    if not isinstance(points, list) or len(points) < 3:
+        raise HTTPException(status_code=422, detail="手绘板框至少需要 3 个点。")
+    xs = [float(p[0]) for p in points if isinstance(p, (list, tuple)) and len(p) >= 2]
+    ys = [float(p[1]) for p in points if isinstance(p, (list, tuple)) and len(p) >= 2]
+    if len(xs) < 3 or len(xs) != len(points):
+        raise HTTPException(status_code=422, detail="手绘点格式不正确。")
+    minx, miny = min(xs), min(ys)
+    w, h = max(xs) - minx, max(ys) - miny
+    if w < 5 or h < 5:
+        raise HTTPException(status_code=422, detail="板框尺寸太小。")
+    normalized = [[round(float(x) - minx, 3), round(float(y) - miny, 3)] for x, y in points]
+    if normalized[0] != normalized[-1]:
+        normalized.append(normalized[0])
+    geom = {
+        "shape": "polygon", "width": round(w, 3), "height": round(h, 3),
+        "corner_radius": 0, "holes": [], "points": normalized,
+        "edge_constraints": list(geometry.get("edge_constraints") or []),
+    }
+    outline = {
+        "schema": board_outline.SCHEMA, "ok": True, "confirmed": False,
+        "source": "canvas", "text": "手绘板框", "geometry": geom,
+        "warnings": [], "preview_svg": board_outline.render_svg(geom, "手绘板框"),
+    }
+    project["board_outline"] = outline
+    _set_outline_artifacts(project, outline)
+    save_project(project)
+    return {"ok": True, "board_outline": outline, "project": _with_runtime(project)}
 
 
 @app.post("/api/projects/{project_id}/board-outline/confirm")

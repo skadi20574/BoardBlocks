@@ -715,6 +715,38 @@ html[data-rail-collapsed="1"] .stage-item:hover .stage-num { color: var(--teal);
   font-family: var(--mono);
   font-size: 9px;
 }
+.outline-draw { margin-bottom: 10px; }
+.outline-draw-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 5px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 8px;
+}
+.outline-tools { display: flex; gap: 4px; }
+.outline-tool {
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 3px 7px;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 8px;
+  cursor: pointer;
+}
+.outline-tool.active { border-color: var(--teal); color: var(--teal); }
+#outlineCanvas {
+  width: 100%;
+  max-height: 300px;
+  display: block;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #071012;
+  cursor: crosshair;
+}
 .outline-preview {
   min-height: 250px;
   display: flex;

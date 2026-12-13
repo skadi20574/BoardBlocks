@@ -371,6 +371,22 @@
       </label>
       <button class="btn ghost" id="outlineUploadBtn" type="button">上传并预览</button>
     </div>
+    <div class="outline-draw">
+      <div class="outline-draw-head">
+        <span>自由绘制板框（100×100mm 画布）</span>
+        <span class="outline-tools">
+          <button class="outline-tool active" data-outline-tool="line" type="button">直线</button>
+          <button class="outline-tool" data-outline-tool="arc" type="button">三点圆弧</button>
+          <button class="outline-tool" id="outlineUndo" type="button">撤销</button>
+          <button class="outline-tool" id="outlineApply" type="button">应用手绘</button>
+        </span>
+      </div>
+      <svg id="outlineCanvas" viewBox="0 0 600 600" aria-label="板框绘制画布">
+        <defs><pattern id="outlineGrid" width="30" height="30" patternUnits="userSpaceOnUse"><path d="M 30 0 L 0 0 0 30" fill="none" stroke="rgba(94,234,212,.12)" stroke-width="1"/></pattern></defs>
+        <rect width="600" height="600" fill="url(#outlineGrid)"></rect>
+        <polyline id="outlineDraft" fill="rgba(94,234,212,.06)" stroke="#5eead4" stroke-width="2" points=""></polyline>
+      </svg>
+    </div>
     <div class="outline-preview" id="outlinePreview"><div class="empty"><p>解析后在这里预览板框</p></div></div>
     <p class="mcu-modal-error" id="outlineError" hidden></p>
     <div class="outline-actions">

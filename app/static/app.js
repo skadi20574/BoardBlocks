@@ -33,6 +33,9 @@ const state = {
   agentGroupOpen: false,
   toolTrace: [],
   toolTraceOpen: false,
+  outlineTool: "line",
+  outlinePoints: [],
+  outlinePending: [],
   mcuSelection: null,
   mcuBusy: false,
   mcuError: "",
@@ -896,6 +899,10 @@ function renderMcuModal() {
   $("#outlineParseBtn")?.addEventListener("click", parseOutline);
   $("#outlineUploadBtn")?.addEventListener("click", uploadOutline);
   $("#outlineConfirmBtn")?.addEventListener("click", confirmOutline);
+  $("#outlineCanvas")?.addEventListener("click", onOutlineCanvasClick);
+  $$("[data-outline-tool]").forEach((el) => el.addEventListener("click", () => chooseOutlineTool(el.dataset.outlineTool)));
+  $("#outlineUndo")?.addEventListener("click", () => { state.outlinePoints.pop(); renderOutlineDraft(); });
+  $("#outlineApply")?.addEventListener("click", applyOutlineCanvas);
   ["mcuMpn", "mcuLcsc", "mcuPackage", "mcuPins"].forEach((id) => {
     $("#" + id)?.addEventListener("input", () => {
       const map = { mcuMpn: "mpn", mcuLcsc: "lcsc", mcuPackage: "package", mcuPins: "pins" };
@@ -2406,10 +2413,95 @@ async function runProject({ until = "schematic", force = false } = {}) {
   }
 }
 
+function outlineSvgPoint(event) {
+  const svg = $("#outlineCanvas");
+  if (!svg) return null;
+  const r = svg.getBoundingClientRect();
+  return {
+    x: ((event.clientX - r.left) / r.width) * 600,
+    y: ((event.clientY - r.top) / r.height) * 600,
+  };
+}
+
+function outlineArcPoints(a, b, c) {
+  // Three-point circular arc, sampled as a polyline for the board outline.
+  const ax = a.x, ay = a.y, bx = b.x, by = b.y, cx = c.x, cy = c.y;
+  const d = 2 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+  if (Math.abs(d) < 1e-6) return [a, c];
+  const ux = ((ax * ax + ay * ay) * (by - cy) + (bx * bx + by * by) * (cy - ay) + (cx * cx + cy * cy) * (ay - by)) / d;
+  const uy = ((ax * ax + ay * ay) * (cx - bx) + (bx * bx + by * by) * (ax - cx) + (cx * cx + cy * cy) * (bx - ax)) / d;
+  const r = Math.hypot(ax - ux, ay - uy);
+  let a0 = Math.atan2(ay - uy, ax - ux);
+  let a1 = Math.atan2(cy - uy, cx - ux);
+  let am = Math.atan2(by - uy, bx - ux);
+  while (a1 <= a0) a1 += Math.PI * 2;
+  if (am < a0 || am > a1) { a0 = a1; a1 = Math.atan2(ay - uy, ax - ux); while (a1 <= a0) a1 += Math.PI * 2; }
+  const out = [];
+  for (let i = 0; i <= 18; i++) {
+    const t = a0 + (a1 - a0) * i / 18;
+    out.push({ x: ux + r * Math.cos(t), y: uy + r * Math.sin(t) });
+  }
+  return out;
+}
+
+function renderOutlineDraft() {
+  const el = $("#outlineDraft");
+  if (!el) return;
+  el.setAttribute("points", state.outlinePoints.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" "));
+}
+
+function onOutlineCanvasClick(event) {
+  const p = outlineSvgPoint(event);
+  if (!p) return;
+  if (state.outlineTool === "arc") {
+    state.outlinePending.push(p);
+    if (state.outlinePending.length === 3) {
+      const [a, b, c] = state.outlinePending;
+      state.outlinePoints.push(...outlineArcPoints(a, b, c));
+      state.outlinePending = [];
+    }
+  } else {
+    state.outlinePoints.push(p);
+  }
+  renderOutlineDraft();
+}
+
+async function applyOutlineCanvas() {
+  if (state.outlinePoints.length < 3) {
+    $("#outlineError").hidden = false;
+    $("#outlineError").textContent = "至少点击 3 个点，形成闭合板框。";
+    return;
+  }
+  const pts = state.outlinePoints.map((p) => [p.x / 6, (600 - p.y) / 6]); // 600px = 100mm
+  try {
+    const res = await api(`/api/projects/${encodeURIComponent(state.project.id)}/board-outline/custom`, {
+      method: "POST",
+      body: JSON.stringify({ geometry: { points: pts } }),
+    });
+    state.project = res.project || state.project;
+    renderOutlinePreview(res.board_outline || {});
+    $("#outlineError").hidden = true;
+    renderAll();
+  } catch (err) {
+    $("#outlineError").hidden = false;
+    $("#outlineError").textContent = err.message;
+  }
+}
+
+function chooseOutlineTool(tool) {
+  state.outlineTool = tool;
+  state.outlinePending = [];
+  $$("[data-outline-tool]").forEach((el) => el.classList.toggle("active", el.dataset.outlineTool === tool));
+}
+
 function openOutlineModal() {
   const outline = state.project?.board_outline || {};
   const text = outline.text || "正方形 50×50mm，圆角半径 5mm；距边角 5mm 打 4 个 M3 金属化螺丝孔；USB-C 在右边，泵和传感器接口在下边。";
   $("#outlineText").value = text;
+  state.outlinePoints = [];
+  state.outlinePending = [];
+  chooseOutlineTool("line");
+  renderOutlineDraft();
   $("#outlineError").hidden = true;
   $("#outlineError").textContent = "";
   renderOutlinePreview(outline);
