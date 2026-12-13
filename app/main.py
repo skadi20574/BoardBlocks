@@ -1196,6 +1196,7 @@ async def _build_pcb_task(project_id: str) -> None:
             board["width"] = outline["geometry"]["width"]
             board["height"] = outline["geometry"]["height"]
             board["corner_radius"] = outline["geometry"].get("corner_radius") or 0
+            board["holes"] = list(outline["geometry"].get("holes") or [])
             spec["board"] = board
         result = await asyncio.to_thread(eda_pcb.build, project_id, spec)
         try:

@@ -241,6 +241,7 @@ for (const c of comps) {
 // every component outside the board.  Keep the requested board size whenever
 // the real layout fits it and grow only when a pad needs the room.
 const specW = @@WIDTH@@, specH = @@HEIGHT@@;
+const specHoles = @@HOLES@@;
 let minX = 0, maxX = specW, minY = -specH, maxY = 0;
 for (const p of pads) {
   const hw = Math.abs(p.size[0]) / 2, hh = Math.abs(p.size[1]) / 2;
@@ -269,6 +270,20 @@ try {
 } catch (e) { outlineUpdate.ok = false; outlineUpdate.error = String(e); }
 const outline = eda.pcb_MathPolygon.createPolygon(['R', board.x0, board.y0, board.x1 - board.x0, board.y1 - board.y0, 0, 0]);
 await eda.pcb_PrimitivePolyline.create('', 11, outline, 10, false);
+// Real mounting holes from the confirmed board-outline schema.  The outline
+// stores mm from its top-left; PCB coordinates are mil with negative Y.
+const mountingHoles = [];
+for (const h of (specHoles || [])) {
+  try {
+    const hx = board.x0 + Number(h.x) * 39.37007874;
+    const hy = board.y1 - Number(h.y) * 39.37007874;
+    const drill = Number(h.drill || 3.2) * 39.37007874;
+    const pad = Number(h.pad || (Number(h.drill || 3.2) * 1.2)) * 39.37007874;
+    const id = String(h.id || ('H' + (mountingHoles.length + 1)));
+    await eda.pcb_PrimitivePad.create(12, id, hx, hy, 0, ['ELLIPSE', pad, pad], '', ['ROUND', drill], 0, 0, 0, Boolean(h.plated !== false), 0);
+    mountingHoles.push({id, x:hx, y:hy, drill, pad, plated:Boolean(h.plated !== false)});
+  } catch (e) {}
+}
 
 // Read the real design rules (JLCPCB capability preset).  The agent router
 // adapts its clearance/via parameters to the rules that DRC will actually
@@ -325,6 +340,7 @@ return {
   pads,
   board,
   outline_update: outlineUpdate,
+  mounting_holes: mountingHoles,
   board_rules: boardRules,
   nets,
   positions,
@@ -765,6 +781,7 @@ def build(project_id: str, spec: dict[str, Any] | None = None) -> dict[str, Any]
             "WIDTH": f"{width_mil:.4f}",
             "HEIGHT": f"{height_mil:.4f}",
             "GRID": f"{GRID_MIL:.4f}",
+            "HOLES": json.dumps((spec.get("board") or {}).get("holes") or []),
         },
     )
     opened = _run(["open", "--path", project_path, "--headless", "true"], 120)

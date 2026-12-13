@@ -283,7 +283,7 @@ def test_route_settings_follow_real_drc_rules() -> None:
             "via_inner_default_mm": 0.30499812,
         }
     )
-    # 6 mil pad clearance + 2 mil safety margin = 8 mil, never below the spec 8.
+    # Fine-pitch boards use a 6 mil floor; the real pad rule + margin still wins.
     assert settings["clearance_mil"] >= 8.0
     assert settings["edge_margin_mil"] >= 0.29972 * 39.37007874
     assert settings["track_width_mil"] >= 10.0
