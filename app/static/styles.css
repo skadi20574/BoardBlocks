@@ -681,6 +681,17 @@ html[data-rail-collapsed="1"] .stage-item:hover .stage-num { color: var(--teal);
   white-space: pre-wrap;
 }
 .outline-modal { width: min(760px, calc(100vw - 32px)); }
+.feasibility-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 10px 0; }
+.feasibility-cell {
+  padding: 9px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--surface-2) 55%, transparent);
+}
+.feasibility-cell b { display: block; color: var(--teal); font-size: 16px; }
+.feasibility-cell span { color: var(--muted); font-family: var(--mono); font-size: 8px; }
+.feasibility-list { margin: 8px 0; padding-left: 16px; color: var(--text-2); font-size: 10px; line-height: 1.7; }
+.feasibility-list li { margin: 2px 0; }
 .outline-text {
   width: 100%;
   resize: vertical;

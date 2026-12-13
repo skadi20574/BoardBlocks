@@ -1225,6 +1225,7 @@ function renderStage() {
     actions.push(`<button class="btn primary" id="buildPcbBtn">生成 PCB</button>`);
   }
   if (stage.id === "pcb") {
+    actions.push(`<button class="btn ghost" id="feasibilityBtn">规划建议</button>`);
     actions.push(`<button class="btn ghost" id="outlineBtn">设计板框</button>`);
   }
   if (produced) {
@@ -1243,6 +1244,9 @@ function renderStage() {
   if (runBtn) runBtn.addEventListener("click", () => runProject());
   $("#buildPcbBtn")?.addEventListener("click", buildPcb);
   $("#outlineBtn")?.addEventListener("click", openOutlineModal);
+  $("#feasibilityBtn")?.addEventListener("click", openFeasibilityModal);
+  $("#feasibilityApply")?.addEventListener("click", applyFeasibility);
+  $("#feasibilityKeep")?.addEventListener("click", () => { $("#feasibilityModal").hidden = true; });
   const approveBtn = $("#approveBtn");
   if (approveBtn) approveBtn.addEventListener("click", approveStage);
   const advanceBtn = $("#advanceBtn");
@@ -2492,6 +2496,60 @@ function chooseOutlineTool(tool) {
   state.outlineTool = tool;
   state.outlinePending = [];
   $$("[data-outline-tool]").forEach((el) => el.classList.toggle("active", el.dataset.outlineTool === tool));
+}
+
+async function openFeasibilityModal() {
+  if (!state.project) return;
+  $("#feasibilityModal").hidden = false;
+  $("#feasibilityError").hidden = true;
+  $("#feasibilityBody").innerHTML = `<div class="empty"><p>正在按器件密度/封装 pitch/网络计算…</p></div>`;
+  try {
+    const res = await api(`/api/projects/${encodeURIComponent(state.project.id)}/pcb/feasibility`);
+    state.project = res.project || state.project;
+    renderFeasibility(res.feasibility || {});
+    renderAll();
+  } catch (err) {
+    $("#feasibilityError").hidden = false;
+    $("#feasibilityError").textContent = err.message;
+  }
+}
+
+function renderFeasibility(report) {
+  const r = report.recommended || {};
+  const reasons = (report.reasons || []).map((x) => `<li>${esc(x)}</li>`).join("");
+  const warnings = (report.warnings || []).map((x) => `<li>${esc(x)}</li>`).join("");
+  $("#feasibilityBody").innerHTML = `
+    <div class="feasibility-grid">
+      <div class="feasibility-cell"><b>${r.width || "—"} × ${r.height || "—"} mm</b><span>建议板框</span></div>
+      <div class="feasibility-cell"><b>${r.layers || 2} 层</b><span>建议层数 · 密度 ${report.density_per_cm2 ?? "—"}/cm²</span></div>
+      <div class="feasibility-cell"><b>${report.component_count ?? "—"}</b><span>器件 / ${report.net_count ?? "—"} 网络</span></div>
+      <div class="feasibility-cell"><b>${report.min_pitch_mm != null ? report.min_pitch_mm + " mm" : "—"}</b><span>最细 pitch</span></div>
+    </div>
+    <div class="mcu-modal-note">${esc(report.cost_note || "")}</div>
+    <ul class="feasibility-list">${reasons || "<li>按当前密度优先 2 层。</li>"}${warnings}</ul>
+    <div class="mcu-modal-note">叠层：${(r.stackup || []).map(esc).join(" / ")}</div>`;
+  $("#feasibilityApply").dataset.width = r.width || "";
+  $("#feasibilityApply").dataset.height = r.height || "";
+  $("#feasibilityApply").dataset.layers = r.layers || 2;
+}
+
+async function applyFeasibility() {
+  if (!state.project) return;
+  const btn = $("#feasibilityApply");
+  try {
+    const res = await api(`/api/projects/${encodeURIComponent(state.project.id)}/pcb/feasibility/apply`, {
+      method: "POST",
+      body: JSON.stringify({ width: Number(btn.dataset.width), height: Number(btn.dataset.height), layers: Number(btn.dataset.layers) }),
+    });
+    state.project = res.project || state.project;
+    state.artifactId = "board_outline_preview";
+    $("#feasibilityModal").hidden = true;
+    renderAll();
+    toast("已采用规划建议；请先在设计板框中确认，再生成 PCB", "ok");
+  } catch (err) {
+    $("#feasibilityError").hidden = false;
+    $("#feasibilityError").textContent = err.message;
+  }
 }
 
 function openOutlineModal() {

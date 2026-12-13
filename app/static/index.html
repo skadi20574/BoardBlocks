@@ -396,6 +396,25 @@
   </div>
 </div>
 
+<div class="modal-backdrop" id="feasibilityModal" hidden>
+  <div class="modal outline-modal">
+    <div class="modal-head">
+      <div>
+        <span class="eyebrow">PCB FEASIBILITY / 初规划</span>
+        <h2>板框与层数建议</h2>
+      </div>
+      <button class="icon-btn" data-close="feasibilityModal" aria-label="关闭">×</button>
+    </div>
+    <p class="hint">默认优先 2 层；只有密度、参考平面或高速接口确实需要时才建议 4/6 层。建议不替代你的机械约束。</p>
+    <div id="feasibilityBody"></div>
+    <p class="mcu-modal-error" id="feasibilityError" hidden></p>
+    <div class="outline-actions">
+      <button class="btn ghost" id="feasibilityKeep" type="button">保持当前板框</button>
+      <button class="btn primary" id="feasibilityApply" type="button">采用建议尺寸/层数</button>
+    </div>
+  </div>
+</div>
+
 <div class="modal-backdrop" id="promptModal" hidden>
     <div class="modal modal-small" role="dialog" aria-modal="true" aria-labelledby="promptTitle">
       <div class="modal-head">

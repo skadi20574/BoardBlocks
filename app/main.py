@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Str
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import agent, board_outline, custom_part, eda, eda_library, eda_pcb, eda_schematic, pcb_quality, prompts, providers, runtime, streaming, tools_web
+from . import agent, board_outline, custom_part, eda, eda_library, eda_pcb, eda_schematic, pcb_feasibility, pcb_quality, prompts, providers, runtime, streaming, tools_web
 from .demo import STAGES, build_artifacts, now_iso
 from .store import (
     create_folder,
@@ -1247,6 +1247,63 @@ async def _build_pcb_task(project_id: str) -> None:
             live["status"] = "failed"
             _append_message(live, {"role": "assistant", "content": f"PCB 生成失败：{exc}", "provider": "lceda-pro", "agent": dict(TOOL_AGENTS["lceda-pro"]), "status": "error"}, stage="pcb")
             save_project(live)
+
+
+@app.get("/api/projects/{project_id}/pcb/feasibility")
+async def get_pcb_feasibility(project_id: str) -> dict[str, Any]:
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    report = pcb_feasibility.evaluate(project.get("spec") or {}, project.get("board_outline"))
+    project["pcb_feasibility"] = report
+    _set_feasibility_artifact(project, report)
+    save_project(project)
+    return {"ok": True, "feasibility": report, "project": _with_runtime(project)}
+
+
+@app.post("/api/projects/{project_id}/pcb/feasibility/apply")
+async def apply_pcb_feasibility(project_id: str, data: dict[str, Any]) -> dict[str, Any]:
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    rec = project.get("pcb_feasibility") or pcb_feasibility.evaluate(project.get("spec") or {}, project.get("board_outline"))
+    r = rec.get("recommended") or {}
+    try:
+        width = float((data or {}).get("width") or r.get("width"))
+        height = float((data or {}).get("height") or r.get("height"))
+        layers = int((data or {}).get("layers") or r.get("layers") or 2)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="width/height/layers 不合法") from exc
+    if not (20 <= width <= 500 and 20 <= height <= 500 and layers in {2, 4, 6}):
+        raise HTTPException(status_code=422, detail="板框尺寸或层数超出支持范围")
+    old = board_outline.normalize_outline(project.get("board_outline"))
+    holes = (old or {}).get("geometry", {}).get("holes") or []
+    geom = {"shape": "rect", "width": width, "height": height, "corner_radius": 0,
+            "holes": holes, "points": [], "edge_constraints": []}
+    outline = {"schema": board_outline.SCHEMA, "ok": True, "confirmed": False,
+               "source": "feasibility", "text": f"PCB 规划建议 {width:g}×{height:g}mm / {layers} 层",
+               "geometry": geom, "warnings": [], "preview_svg": board_outline.render_svg(geom, "规划建议")}
+    project["board_outline"] = outline
+    project["pcb_layers"] = layers
+    if isinstance(project.get("spec"), dict):
+        project["spec"].setdefault("board", {})["width"] = width
+        project["spec"]["board"]["height"] = height
+        project["spec"]["board"]["layers"] = layers
+    _set_outline_artifacts(project, outline)
+    _set_feasibility_artifact(project, rec)
+    save_project(project)
+    return {"ok": True, "board_outline": outline, "feasibility": rec, "project": _with_runtime(project)}
+
+
+def _set_feasibility_artifact(project: dict[str, Any], report: dict[str, Any]) -> None:
+    artifacts = project.setdefault("artifacts", {})
+    pcb_artifacts = artifacts.setdefault("pcb", [])
+    pcb_artifacts[:] = [a for a in pcb_artifacts if a.get("id") != "pcb_feasibility"]
+    pcb_artifacts.insert(0, _artifact("pcb_feasibility", "pcb_feasibility.json", "json", report,
+                                     "PCB 初规划：板框尺寸、2/4/6 层建议、成本与密度依据。"))
+    stage = next((s for s in project.get("stages", []) if s.get("id") == "pcb"), None)
+    if stage is not None:
+        stage["artifacts"] = [a.get("id") for a in pcb_artifacts]
 
 
 @app.get("/api/projects/{project_id}/board-outline")
