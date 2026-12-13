@@ -2735,8 +2735,18 @@ for (const pr of pageResults) {
       try {
         await ensurePage(pr.index);
         const side = pinSideOf(leg.component, leg.geomPin);
-        const flagRotation = side === 'bottom' ? 180 : side === 'top' ? 0 : side === 'left' ? 90 : 270;
-        const flag = await eda.sch_PrimitiveComponent.createNetFlag(isGroundNet(name) ? 'Ground' : 'Power', name, real.x, real.y, flagRotation, false);
+        const ground = isGroundNet(name);
+        // GND default connection is at the TOP of the symbol; 5V/power default
+        // connection is at the BOTTOM.  The two must be rotated differently,
+        // otherwise one of them is upside down on top/bottom pins.
+        const flagRotation = side === 'top'
+          ? (ground ? 180 : 0)
+          : side === 'bottom'
+            ? (ground ? 0 : 180)
+            : side === 'left'
+              ? (ground ? 90 : 270)
+              : (ground ? 270 : 90);
+        const flag = await eda.sch_PrimitiveComponent.createNetFlag(ground ? 'Ground' : 'Power', name, real.x, real.y, flagRotation, false);
         const flagId = flag && flag.getState_PrimitiveId ? flag.getState_PrimitiveId() : null;
         let flagBBox = null;
         try { if (flagId) flagBBox = await eda.sch_Primitive.getPrimitivesBBox([flagId]); } catch (e) { note('power flag bbox failed: ' + name + ' :: ' + e); }
