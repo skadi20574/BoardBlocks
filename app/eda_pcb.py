@@ -141,7 +141,24 @@ await eda.pcb_PrimitivePour.create('GND', 1, top, 'solid', false, 'GND_TOP', 0, 
 await eda.pcb_PrimitivePour.create('GND', 2, bottom, 'solid', false, 'GND_BOTTOM', 1, 10, false);
 await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
 await eda.pcb_Document.save();
-const finalDrc = await eda.pcb_Drc.checkDetailed();
+let finalDrc = await eda.pcb_Drc.checkDetailed();
+// Remove a GND stitching via only when DRC reports a hole-to-hole spacing
+// violation and a matching via is demonstrably near the reported point.
+// Signal vias are left untouched; the remaining track/slot warning is reported.
+try {
+  for (const v of (finalDrc && finalDrc.violations) || []) {
+    if (v.errorType !== 'Other Spacing') continue;
+    const p = v.position || {};
+    const vias = await eda.pcb_PrimitiveVia.getAll();
+    const hit = (vias || []).find((x) => x.getState_Net() === 'GND'
+      && Math.abs(Number(x.getState_X()) - Number(p.x)) < 80
+      && Math.abs(Number(x.getState_Y()) - Number(p.y)) < 80);
+    if (hit) await eda.pcb_PrimitiveVia.delete([hit.getState_PrimitiveId()]);
+  }
+  await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
+  await eda.pcb_Document.save();
+  finalDrc = await eda.pcb_Drc.checkDetailed();
+} catch (e) {}
 const comps = await eda.pcb_PrimitiveComponent.getAll();
 const tracks = await eda.pcb_PrimitiveLine.getAll();
 const vias = await eda.pcb_PrimitiveVia.getAll();
