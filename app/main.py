@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Str
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import agent, custom_part, eda, eda_library, eda_pcb, eda_schematic, prompts, providers, runtime, streaming, tools_web
+from . import agent, board_outline, custom_part, eda, eda_library, eda_pcb, eda_schematic, prompts, providers, runtime, streaming, tools_web
 from .demo import STAGES, build_artifacts, now_iso
 from .store import (
     create_folder,
@@ -48,7 +48,7 @@ REQUIRED_ARTIFACTS: dict[str, list[str]] = {
     "power": ["power_tree"],
     "sourcing": ["sourcing_bom", "selection_json", "library_check", "datasheet_facts"],
     "schematic": ["schematic_netlist", "schematic_checks", "eda_schematic_svg", "eda_erc"],
-    "pcb": ["pcb_manifest", "pcb_drc"],
+    "pcb": ["board_outline", "pcb_manifest", "pcb_drc"],
     "fab": ["fab_manifest", "gerber_manifest"],
     "bringup": ["test_plan", "fault_tree"],
 }
@@ -1189,7 +1189,15 @@ async def _build_pcb_task(project_id: str) -> None:
     save_project(live)
     streaming.publish_status(project_id, stage="pcb", stage_title="PCB", status="running", detail="正在创建 PCB、导入网表、自动布局/布线、铺铜和 DRC", running=True)
     try:
-        result = await asyncio.to_thread(eda_pcb.build, project_id, live.get("spec") or {})
+        spec = dict(live.get("spec") or {})
+        outline = board_outline.normalize_outline(live.get("board_outline"))
+        if outline and outline.get("confirmed") and outline.get("geometry"):
+            board = dict(spec.get("board") or {})
+            board["width"] = outline["geometry"]["width"]
+            board["height"] = outline["geometry"]["height"]
+            board["corner_radius"] = outline["geometry"].get("corner_radius") or 0
+            spec["board"] = board
+        result = await asyncio.to_thread(eda_pcb.build, project_id, spec)
         live = get_project(project_id) or live
         artifacts = live.setdefault("artifacts", {})
         pcb_artifacts = artifacts.setdefault("pcb", [])
@@ -1220,6 +1228,69 @@ async def _build_pcb_task(project_id: str) -> None:
             save_project(live)
 
 
+@app.get("/api/projects/{project_id}/board-outline")
+async def get_board_outline(project_id: str) -> dict[str, Any]:
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    return {"ok": True, "board_outline": project.get("board_outline"), "project": _with_runtime(project)}
+
+
+@app.post("/api/projects/{project_id}/board-outline/parse")
+async def parse_board_outline(project_id: str, data: dict[str, Any]) -> dict[str, Any]:
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    if project.get("running"):
+        raise HTTPException(status_code=409, detail="项目正在运行中，请稍后设计板框。")
+    text = str((data or {}).get("text") or "").strip()
+    if not text:
+        parsed = {"ok": False, "error": "BOARD_TEXT_EMPTY", "warnings": ["BOARD_TEXT_EMPTY"]}
+    else:
+        parsed = board_outline.parse_natural(text)
+    parsed["confirmed"] = False
+    parsed["source"] = "natural"
+    project["board_outline"] = parsed
+    _set_outline_artifacts(project, parsed)
+    save_project(project)
+    return {"ok": bool(parsed.get("ok")), "board_outline": parsed, "project": _with_runtime(project)}
+
+
+@app.post("/api/projects/{project_id}/board-outline/confirm")
+async def confirm_board_outline(project_id: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    if project.get("running"):
+        raise HTTPException(status_code=409, detail="项目正在运行中，请稍后确认板框。")
+    outline = project.get("board_outline")
+    if isinstance(data, dict) and isinstance(data.get("board_outline"), dict):
+        outline = data["board_outline"]
+    normalized = board_outline.normalize_outline(outline)
+    if not normalized or not normalized.get("ok") or not normalized.get("geometry"):
+        raise HTTPException(status_code=422, detail="板框还没有成功解析，不能确认。")
+    normalized["confirmed"] = True
+    project["board_outline"] = normalized
+    _set_outline_artifacts(project, normalized)
+    save_project(project)
+    return {"ok": True, "board_outline": normalized, "project": _with_runtime(project)}
+
+
+def _set_outline_artifacts(project: dict[str, Any], outline: dict[str, Any]) -> None:
+    artifacts = project.setdefault("artifacts", {})
+    pcb_artifacts = artifacts.setdefault("pcb", [])
+    pcb_artifacts[:] = [a for a in pcb_artifacts if a.get("id") not in {"board_outline", "board_outline_preview"}]
+    geom = (outline or {}).get("geometry") or {}
+    pcb_artifacts.insert(0, _artifact("board_outline", "board_outline.json", "json", outline,
+                                     "板框确认数据；未确认前 PCB 生成会被阻止。"))
+    if outline.get("preview_svg"):
+        pcb_artifacts.insert(1, _artifact("board_outline_preview", "board_outline.svg", "svg",
+                                          outline.get("preview_svg"), "板框预览；确认后才进入布局布线。"))
+    stage = next((s for s in project.get("stages", []) if s.get("id") == "pcb"), None)
+    if stage is not None:
+        stage["artifacts"] = [a.get("id") for a in pcb_artifacts]
+
+
 @app.post("/api/projects/{project_id}/pcb/build")
 async def build_pcb(project_id: str) -> dict[str, Any]:
     project = get_project(project_id)
@@ -1229,6 +1300,9 @@ async def build_pcb(project_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=409, detail="项目正在运行中")
     if not any(a.get("id") == "eda_manifest" for a in (project.get("artifacts", {}).get("schematic", []))):
         raise HTTPException(status_code=409, detail="需要先有成功的 EDA 原理图（eda_manifest）。")
+    outline = board_outline.normalize_outline(project.get("board_outline"))
+    if not outline or not outline.get("confirmed"):
+        raise HTTPException(status_code=409, detail="请先在“板框设计”中解析并确认板框，再生成 PCB。")
     task = asyncio.create_task(_build_pcb_task(project_id))
     _TASKS.add(task)
     task.add_done_callback(_TASKS.discard)

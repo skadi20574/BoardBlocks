@@ -680,6 +680,33 @@ html[data-rail-collapsed="1"] .stage-item:hover .stage-num { color: var(--teal);
   line-height: 1.5;
   white-space: pre-wrap;
 }
+.outline-modal { width: min(760px, calc(100vw - 32px)); }
+.outline-text {
+  width: 100%;
+  resize: vertical;
+  min-height: 96px;
+  margin: 10px 0;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--surface-2) 70%, transparent);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 1.6;
+}
+.outline-preview {
+  min-height: 250px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-deep);
+}
+.outline-preview svg { max-width: 100%; max-height: 420px; height: auto; }
+.outline-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
 .mcu-form { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
 .mcu-form label { margin: 0; }
 .mcu-form label.wide { grid-column: 1 / -1; }

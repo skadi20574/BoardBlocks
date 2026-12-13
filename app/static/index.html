@@ -354,7 +354,27 @@
     <button class="btn ghost" id="mcuFixedChange" type="button">换主控</button>
   </div>
 
-  <div class="modal-backdrop" id="promptModal" hidden>
+  <div class="modal-backdrop" id="outlineModal" hidden>
+  <div class="modal outline-modal">
+    <div class="modal-head">
+      <div>
+        <span class="eyebrow">BOARD OUTLINE / 板框设计</span>
+        <h2>先确认板框，再布局布线</h2>
+      </div>
+      <button class="icon-btn" data-close="outlineModal" aria-label="关闭">×</button>
+    </div>
+    <p class="hint">用自然语言描述尺寸、圆角、M3 孔和接口方向。解析后先预览，确认前不会生成 PCB。</p>
+    <textarea id="outlineText" class="outline-text" rows="5" placeholder="正方形 50×50mm，圆角半径 5mm；距边角 5mm 打 4 个 M3 金属化螺丝孔；USB-C 在右边，泵和传感器接口在下边。"></textarea>
+    <div class="outline-preview" id="outlinePreview"><div class="empty"><p>解析后在这里预览板框</p></div></div>
+    <p class="mcu-modal-error" id="outlineError" hidden></p>
+    <div class="outline-actions">
+      <button class="btn ghost" id="outlineParseBtn" type="button">解析并预览</button>
+      <button class="btn primary" id="outlineConfirmBtn" type="button">确认板框</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="promptModal" hidden>
     <div class="modal modal-small" role="dialog" aria-modal="true" aria-labelledby="promptTitle">
       <div class="modal-head">
         <div>

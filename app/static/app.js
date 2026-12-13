@@ -893,6 +893,8 @@ function renderMcuModal() {
     });
   });
   $("#mcuUploadBtn")?.addEventListener("click", uploadDatasheet);
+  $("#outlineParseBtn")?.addEventListener("click", parseOutline);
+  $("#outlineConfirmBtn")?.addEventListener("click", confirmOutline);
   ["mcuMpn", "mcuLcsc", "mcuPackage", "mcuPins"].forEach((id) => {
     $("#" + id)?.addEventListener("input", () => {
       const map = { mcuMpn: "mpn", mcuLcsc: "lcsc", mcuPackage: "package", mcuPins: "pins" };
@@ -1214,6 +1216,9 @@ function renderStage() {
   if (stage.id === "schematic" && produced && currentArtifacts().some((a) => a.id === "eda_manifest")) {
     actions.push(`<button class="btn primary" id="buildPcbBtn">生成 PCB</button>`);
   }
+  if (stage.id === "pcb") {
+    actions.push(`<button class="btn ghost" id="outlineBtn">设计板框</button>`);
+  }
   if (produced) {
     const label = nextStage ? "进入下一步" : "最后一步";
     const title = !nextStage
@@ -1229,6 +1234,7 @@ function renderStage() {
   const runBtn = $("#runBtn") || $("#rerunBtn");
   if (runBtn) runBtn.addEventListener("click", () => runProject());
   $("#buildPcbBtn")?.addEventListener("click", buildPcb);
+  $("#outlineBtn")?.addEventListener("click", openOutlineModal);
   const approveBtn = $("#approveBtn");
   if (approveBtn) approveBtn.addEventListener("click", approveStage);
   const advanceBtn = $("#advanceBtn");
@@ -2396,6 +2402,79 @@ async function runProject({ until = "schematic", force = false } = {}) {
   } catch (err) {
     if (err.status === 409 && handleBlocked(err, { until })) return;
     toast(`启动失败：${err.message}`, "danger");
+  }
+}
+
+function openOutlineModal() {
+  const outline = state.project?.board_outline || {};
+  const text = outline.text || "正方形 50×50mm，圆角半径 5mm；距边角 5mm 打 4 个 M3 金属化螺丝孔；USB-C 在右边，泵和传感器接口在下边。";
+  $("#outlineText").value = text;
+  $("#outlineError").hidden = true;
+  $("#outlineError").textContent = "";
+  renderOutlinePreview(outline);
+  $("#outlineModal").hidden = false;
+}
+
+function renderOutlinePreview(outline) {
+  const el = $("#outlinePreview");
+  if (!el) return;
+  if (outline?.preview_svg) {
+    el.innerHTML = outline.preview_svg;
+  } else {
+    el.innerHTML = `<div class="empty"><p>解析后在这里预览板框</p></div>`;
+  }
+  const confirmed = !!outline?.confirmed;
+  $("#outlineConfirmBtn").disabled = !outline?.ok || confirmed;
+  $("#outlineConfirmBtn").textContent = confirmed ? "板框已确认" : "确认板框";
+}
+
+async function parseOutline() {
+  if (!state.project) return;
+  const text = $("#outlineText").value.trim();
+  if (!text) {
+    $("#outlineError").hidden = false;
+    $("#outlineError").textContent = "请先描述板框。";
+    return;
+  }
+  $("#outlineParseBtn").disabled = true;
+  try {
+    const res = await api(`/api/projects/${encodeURIComponent(state.project.id)}/board-outline/parse`, {
+      method: "POST",
+      body: JSON.stringify({ text }),
+    });
+    state.project = res.project || state.project;
+    const outline = res.board_outline || {};
+    renderOutlinePreview(outline);
+    if (!outline.ok) {
+      $("#outlineError").hidden = false;
+      $("#outlineError").textContent = `解析不完整：${(outline.warnings || []).join("、") || "请补充尺寸"}`;
+    } else {
+      $("#outlineError").hidden = true;
+      $("#outlineError").textContent = "";
+    }
+    renderAll();
+  } catch (err) {
+    $("#outlineError").hidden = false;
+    $("#outlineError").textContent = err.message;
+  } finally {
+    $("#outlineParseBtn").disabled = false;
+  }
+}
+
+async function confirmOutline() {
+  if (!state.project) return;
+  try {
+    const res = await api(`/api/projects/${encodeURIComponent(state.project.id)}/board-outline/confirm`, {
+      method: "POST",
+      body: JSON.stringify({ board_outline: state.project.board_outline }),
+    });
+    state.project = res.project || state.project;
+    $("#outlineModal").hidden = true;
+    renderAll();
+    toast("板框已确认；现在可以生成 PCB", "ok");
+  } catch (err) {
+    $("#outlineError").hidden = false;
+    $("#outlineError").textContent = err.message;
   }
 }
 
