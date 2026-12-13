@@ -933,6 +933,7 @@ def build(project_id: str, spec: dict[str, Any] | None = None) -> dict[str, Any]
         "route_rules": settings,
         "board_rules": board_rules,
         "outline_update": plan_value.get("outline_update"),
+        "mounting_holes": plan_value.get("mounting_holes") or [],
         "board": board,
         "drc_ok": count == 0,
         "drc_count": count,
