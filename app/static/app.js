@@ -1211,6 +1211,9 @@ function renderStage() {
   } else if (stage.status === "approved") {
     actions.push(`<button class="btn ghost" disabled>已通过</button>`);
   }
+  if (stage.id === "schematic" && produced && currentArtifacts().some((a) => a.id === "eda_manifest")) {
+    actions.push(`<button class="btn primary" id="buildPcbBtn">生成 PCB</button>`);
+  }
   if (produced) {
     const label = nextStage ? "进入下一步" : "最后一步";
     const title = !nextStage
@@ -1225,6 +1228,7 @@ function renderStage() {
 
   const runBtn = $("#runBtn") || $("#rerunBtn");
   if (runBtn) runBtn.addEventListener("click", () => runProject());
+  $("#buildPcbBtn")?.addEventListener("click", buildPcb);
   const approveBtn = $("#approveBtn");
   if (approveBtn) approveBtn.addEventListener("click", approveStage);
   const advanceBtn = $("#advanceBtn");
@@ -1609,7 +1613,13 @@ function renderArtifact(artifact, view, note) {
   if (!artifact) return;
   const content = artifact.content;
   const kind = artifact.kind;
-  if (kind === "svg") {
+  if (kind === "image") {
+    const src = artifact.id === "pcb_preview"
+      ? `/api/projects/${encodeURIComponent(state.project.id)}/pcb/png?t=${Date.now()}`
+      : `/api/projects/${encodeURIComponent(state.project.id)}/artifacts/${encodeURIComponent(artifact.id)}/raw`;
+    view.innerHTML = `<div class="artifact-image"><img src="${src}" alt="${esc(artifact.name || "PCB preview")}"></div>`;
+    note.textContent = "真实嘉立创 EDA 渲染；点击下载 PDF / Gerber 查看完整版图。";
+  } else if (kind === "svg") {
     const wide = artifact.id === "schematic_svg" || artifact.id === "board_svg";
     // Locally rendered vector artifacts bake the dark palette into the SVG;
     // light mode inverts them. EDA-exported SVGs use a white canvas and are
@@ -2386,6 +2396,22 @@ async function runProject({ until = "schematic", force = false } = {}) {
   } catch (err) {
     if (err.status === 409 && handleBlocked(err, { until })) return;
     toast(`启动失败：${err.message}`, "danger");
+  }
+}
+
+async function buildPcb() {
+  if (!state.project || state.project.running) return;
+  try {
+    const res = await api(`/api/projects/${encodeURIComponent(state.project.id)}/pcb/build`, { method: "POST" });
+    if (res.started) {
+      state.stageId = "pcb";
+      state.artifactId = null;
+      startPolling();
+      toast("已开始生成 PCB：布局 → 布线 → 铺铜/过孔 → DRC → 导出", "info");
+      renderAll();
+    }
+  } catch (err) {
+    toast(`PCB 生成失败：${err.message}`, "danger", { detail: err.data ? JSON.stringify(err.data, null, 2) : "" });
   }
 }
 

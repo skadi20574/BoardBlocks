@@ -1210,6 +1210,8 @@ html[data-rail-collapsed="1"] .stage-item:hover .stage-num { color: var(--teal);
   opacity: 1;
 }
 .artifact-view { flex: 1; min-height: 0; overflow: auto; padding: 14px; }
+.artifact-image { overflow: auto; border: 1px solid var(--line); border-radius: 2px; background: var(--surface-deep); }
+.artifact-image img { display: block; width: 100%; height: auto; }
 .svg-scroll { overflow: auto; border: 1px solid var(--line); border-radius: 2px; background: var(--surface-deep); }
 .svg-scroll svg { display: block; width: 100%; height: auto; border: 0; border-radius: 0; background: transparent; }
 .svg-scroll.wide svg { width: 100%; min-width: 980px; }

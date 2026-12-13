@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Str
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import agent, custom_part, eda, eda_library, eda_schematic, prompts, providers, runtime, streaming, tools_web
+from . import agent, custom_part, eda, eda_library, eda_pcb, eda_schematic, prompts, providers, runtime, streaming, tools_web
 from .demo import STAGES, build_artifacts, now_iso
 from .store import (
     create_folder,
@@ -48,7 +48,7 @@ REQUIRED_ARTIFACTS: dict[str, list[str]] = {
     "power": ["power_tree"],
     "sourcing": ["sourcing_bom", "selection_json", "library_check", "datasheet_facts"],
     "schematic": ["schematic_netlist", "schematic_checks", "eda_schematic_svg", "eda_erc"],
-    "pcb": ["pcb_plan", "drc"],
+    "pcb": ["pcb_manifest", "pcb_drc"],
     "fab": ["fab_manifest", "gerber_manifest"],
     "bringup": ["test_plan", "fault_tree"],
 }
@@ -1177,6 +1177,95 @@ async def _regenerate_eda(project_id: str, choice: dict[str, Any], previous_stat
             live.pop("active_agent", None)
             live["status"] = "done" if previous_status == "running" else (previous_status or "draft")
             save_project(live)
+
+
+async def _build_pcb_task(project_id: str) -> None:
+    live = get_project(project_id)
+    if not live:
+        return
+    live["running"] = True
+    live["status"] = "running"
+    live["current_stage"] = "pcb"
+    save_project(live)
+    streaming.publish_status(project_id, stage="pcb", stage_title="PCB", status="running", detail="正在创建 PCB、导入网表、自动布局/布线、铺铜和 DRC", running=True)
+    try:
+        result = await asyncio.to_thread(eda_pcb.build, project_id, live.get("spec") or {})
+        live = get_project(project_id) or live
+        artifacts = live.setdefault("artifacts", {})
+        pcb_artifacts = artifacts.setdefault("pcb", [])
+        pcb_artifacts[:] = []
+        pcb_artifacts.append(_artifact("pcb_manifest", "pcb_manifest.json", "json", result, "真实嘉立创 EDA PCB：布局、布线、铺铜、过孔、DRC。"))
+        pcb_artifacts.append(_artifact("pcb_drc", "pcb_drc.json", "json", result.get("drc") or {}, "真实 PCB DRC（checkDetailed）。"))
+        if result.get("preview"):
+            pcb_artifacts.append(_artifact("pcb_preview", "pcb.png", "image", result["preview"], "真实嘉立创 EDA PCB 渲染预览。", file=result["preview"]))
+        if result.get("pdf"):
+            pcb_artifacts.append(_artifact("pcb_pdf", "pcb.pdf", "text", result["pdf"], "PCB 预览 PDF；可下载查看真实版图。", file=result["pdf"]))
+        if result.get("gerber"):
+            pcb_artifacts.append(_artifact("pcb_gerber", "gerber.zip", "text", result["gerber"], "PCB Gerber 制造包。", file=result["gerber"]))
+        stage = next((s for s in live.get("stages", []) if s.get("id") == "pcb"), None)
+        if stage is not None:
+            stage["artifacts"] = [a["id"] for a in pcb_artifacts]
+            stage["status"] = "done" if result.get("pdf") and result.get("gerber") else "failed"
+        _append_message(live, {"role": "assistant", "content": (f"PCB 已生成：{result.get('components',0)} 器件、{result.get('tracks',0)} 段走线、{result.get('vias',0)} 个过孔、{result.get('pours',0)} 个铺铜；DRC {result.get('drc_count',0)} 条。" + (" 警告：" + result.get("warning","") if result.get("warning") else "")), "provider": "lceda-pro", "agent": dict(TOOL_AGENTS["lceda-pro"]), "status": "done" if result.get("ok") else "error"}, stage="pcb")
+        live["running"] = False
+        live["status"] = "done"
+        save_project(live)
+        streaming.publish_status(project_id, stage="pcb", stage_title="PCB", status="done" if result.get("ok") else "failed", detail=result.get("warning") or "PCB 已导出", running=False)
+    except Exception as exc:  # noqa: BLE001
+        live = get_project(project_id)
+        if live:
+            live["running"] = False
+            live["status"] = "failed"
+            _append_message(live, {"role": "assistant", "content": f"PCB 生成失败：{exc}", "provider": "lceda-pro", "agent": dict(TOOL_AGENTS["lceda-pro"]), "status": "error"}, stage="pcb")
+            save_project(live)
+
+
+@app.post("/api/projects/{project_id}/pcb/build")
+async def build_pcb(project_id: str) -> dict[str, Any]:
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    if project.get("running"):
+        raise HTTPException(status_code=409, detail="项目正在运行中")
+    if not any(a.get("id") == "eda_manifest" for a in (project.get("artifacts", {}).get("schematic", []))):
+        raise HTTPException(status_code=409, detail="需要先有成功的 EDA 原理图（eda_manifest）。")
+    task = asyncio.create_task(_build_pcb_task(project_id))
+    _TASKS.add(task)
+    task.add_done_callback(_TASKS.discard)
+    return {"ok": True, "started": True}
+
+
+@app.get("/api/projects/{project_id}/pcb/png")
+async def pcb_png(project_id: str) -> FileResponse:
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    path = next((a.get("file") for a in project.get("artifacts", {}).get("pcb", []) if a.get("id") == "pcb_preview" and a.get("file")), None)
+    if not path or not Path(path).is_file():
+        raise HTTPException(status_code=404, detail="pcb preview not found")
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/projects/{project_id}/pcb/pdf")
+async def pcb_pdf(project_id: str) -> FileResponse:
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    path = next((a.get("file") for a in project.get("artifacts", {}).get("pcb", []) if a.get("id") == "pcb_pdf" and a.get("file")), None)
+    if not path or not Path(path).is_file():
+        raise HTTPException(status_code=404, detail="pcb pdf not found")
+    return FileResponse(path, media_type="application/pdf", filename="pcb.pdf")
+
+
+@app.get("/api/projects/{project_id}/pcb/gerber")
+async def pcb_gerber(project_id: str) -> FileResponse:
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    path = next((a.get("file") for a in project.get("artifacts", {}).get("pcb", []) if a.get("id") == "pcb_gerber" and a.get("file")), None)
+    if not path or not Path(path).is_file():
+        raise HTTPException(status_code=404, detail="pcb gerber not found")
+    return FileResponse(path, media_type="application/zip", filename="gerber.zip")
 
 
 @app.post("/api/projects/{project_id}/eda/upload-datasheet")
