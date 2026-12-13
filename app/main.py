@@ -1447,6 +1447,13 @@ def _apply_eda_result(
     schematic = artifacts.setdefault("schematic", [])
     schematic[:] = [a for a in schematic if not str(a.get("id") or "").startswith("eda_")]
     if eda_result.get("ok"):
+        # A successful rebuild supersedes the previous EDA failure bubble.
+        # Keep the history in eda_error artifacts if needed, but do not leave a
+        # stale "generation failed" message next to working EDA artifacts.
+        live["messages"] = [
+            m for m in (live.get("messages") or [])
+            if not (str(m.get("provider") or "") == "lceda-pro" and str(m.get("status") or "") == "error")
+        ]
         pages = eda_result.get("pages") or []
         project_path = str(eda_result.get("project_path") or "")
         design_dir = Path(project_path).parent if project_path else None
