@@ -875,8 +875,9 @@ for (const c of BOM) {
   rec.footprint = String(row.footprintName || '');
   rec.geom = await symbolGeometry(row);
   const full = rec.geom ? (rec.geom.fullBBox || rec.geom.bodyBBox) : null;
+  let rot = 0;
   if (full) {
-    const bb = transformBBox(full, 0);
+    const bb = transformBBox(full, rot);
     rec.bb = bb;
     rec.w = Math.max(20, bb.maxX - bb.minX);
     rec.h = Math.max(20, bb.maxY - bb.minY);
@@ -884,7 +885,7 @@ for (const c of BOM) {
     rec.bb = { minX: -40, minY: -30, maxX: 40, maxY: 30 };
     rec.w = 80; rec.h = 60;
   }
-  rec.rot = 0;
+  rec.rot = rot;
   matched.push(rec);
   note('matched ' + rec.ref + ' -> ' + rec.libName + ' (' + rec.supplierId + ') ' + rec.matchKind + ' score=' + rec.score);
 }
@@ -2733,7 +2734,9 @@ for (const pr of pageResults) {
       const real = pinOf(leg.component.designator, leg.geomPin.pinNumber) || { x: planned.x + (f ? f.ox : 0), y: planned.y + (f ? f.oy : 0) };
       try {
         await ensurePage(pr.index);
-        const flag = await eda.sch_PrimitiveComponent.createNetFlag(isGroundNet(name) ? 'Ground' : 'Power', name, real.x, real.y, 0, false);
+        const side = pinSideOf(leg.component, leg.geomPin);
+        const flagRotation = side === 'bottom' ? 180 : side === 'top' ? 0 : side === 'left' ? 90 : 270;
+        const flag = await eda.sch_PrimitiveComponent.createNetFlag(isGroundNet(name) ? 'Ground' : 'Power', name, real.x, real.y, flagRotation, false);
         const flagId = flag && flag.getState_PrimitiveId ? flag.getState_PrimitiveId() : null;
         let flagBBox = null;
         try { if (flagId) flagBBox = await eda.sch_Primitive.getPrimitivesBBox([flagId]); } catch (e) { note('power flag bbox failed: ' + name + ' :: ' + e); }
