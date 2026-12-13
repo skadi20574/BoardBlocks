@@ -120,13 +120,21 @@ def _half_extents(item: dict[str, Any]) -> tuple[float, float]:
     return w / 2.0, h / 2.0
 
 
-def normalize_pads(raw: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+def normalize_pads(
+    raw: Iterable[dict[str, Any]],
+    layers: Iterable[int] | None = None,
+) -> list[dict[str, Any]]:
     """Normalize the EDA pad payload into router pads.
 
     Each pad is ``{net, x, y, layers, ref, number, hw, hh}``.  Pads without a
     net or with broken coordinates are dropped (a pad that belongs to no net
     cannot create a track).
+
+    ``layers`` is the set of copper layers this router may use (default
+    ``_LAYERS``).  For a multi-layer board the router still only uses the two
+    outer layers; inner layers are reserved for GND/power planes.
     """
+    copper_layers = tuple(int(layer) for layer in (layers or _LAYERS))
     pads: list[dict[str, Any]] = []
     for item in raw or []:
         if not isinstance(item, dict):
@@ -148,7 +156,7 @@ def normalize_pads(raw: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
                 layer = int(layer)
             except (TypeError, ValueError):
                 continue
-            if layer in _LAYERS and layer not in clean_layers:
+            if layer in copper_layers and layer not in clean_layers:
                 clean_layers.append(layer)
         if not clean_layers:
             clean_layers = [1]
@@ -212,8 +220,10 @@ class _Grid:
         via_hole: float = VIA_HOLE,
         via_diameter: float = VIA_DIAMETER,
         edge_margin: float = EDGE_MARGIN,
+        copper_layers: Iterable[int] | None = None,
     ) -> None:
         self.grid = float(grid)
+        self.layers = tuple(int(layer) for layer in (copper_layers or _LAYERS))
         self.x0 = float(x0)
         self.y0 = float(y0)
         self.x1 = float(x1)
@@ -240,15 +250,15 @@ class _Grid:
 
         #: cell -> set of pad owners whose keepout covers it (static)
         #: a track of net N may only use a cell whose owners are exactly {N}
-        self.pad_owners: list[dict[tuple[int, int], set[str]]] = [{}, {}]
+        self.pad_owners: list[dict[tuple[int, int], set[str]]] = [{}, {}, {}, {}]
         #: cells where a via may not be placed (pad copper + via clearance)
         self.via_pad_block: set[tuple[int, int]] = set()
         #: cells where a via drill would violate the hole-to-hole rule
         self.via_hole_block: set[tuple[int, int]] = set()
         #: dynamic: cell -> net occupying it with a track
-        self.track_owner: list[dict[tuple[int, int], str]] = [{}, {}]
+        self.track_owner: list[dict[tuple[int, int], str]] = [{}, {}, {}, {}]
         #: dynamic: cells blocked around a placed via (foreign nets keep out)
-        self.via_keepout: list[dict[tuple[int, int], str]] = [{}, {}]
+        self.via_keepout: list[dict[tuple[int, int], str]] = [{}, {}, {}, {}]
         #: a track's copper clearance can need a whole extra grid cell when the
         #: pitch is finer than width + clearance (for example a 10 mil grid)
         self.need_corridor = (self.track_width + self.clearance) > self.grid + 1e-9
@@ -370,7 +380,7 @@ class _Grid:
                 # Copper-to-hole clearance is net-aware (a track/pad may enter
                 # its own through-hole pad), but hole-to-hole is not: two drills
                 # may never be closer than the 0.3 mm rule whatever the nets.
-                for layer in _LAYERS:
+                for layer in self.layers:
                     owners = self.pad_owners[layer - 1]
                     for cell in self._cells_near_rect(hole_x, hole_y, hole_hw, hole_hh, hole_track_keep):
                         owners.setdefault(cell, set()).add(net)
@@ -424,7 +434,7 @@ class _Grid:
             return False
         if (ix, iy) in self.via_hole_block:
             return False
-        for layer in _LAYERS:
+        for layer in self.layers:
             if self.track_owner[layer - 1].get((ix, iy)) not in (None, net):
                 return False
             if (ix, iy) in self.via_keepout[layer - 1]:
@@ -433,7 +443,7 @@ class _Grid:
         # exist: checking only the centre cell would allow a 0-mil overlap.
         for dx, dy in self.via_offsets:
             cx, cy = ix + dx, iy + dy
-            for layer in _LAYERS:
+            for layer in self.layers:
                 owner = self.track_owner[layer - 1].get((cx, cy))
                 if owner is not None and owner != net:
                     return False
@@ -441,8 +451,8 @@ class _Grid:
 
     # -- dynamic occupancy ---------------------------------------------
     def clear_dynamic(self) -> None:
-        self.track_owner = [{}, {}]
-        self.via_keepout = [{}, {}]
+        self.track_owner = [{}, {}, {}, {}]
+        self.via_keepout = [{}, {}, {}, {}]
 
     def add_segment(self, net: str, layer: int, a: tuple[float, float], b: tuple[float, float]) -> None:
         neighbours = ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)) if self.need_corridor else ((0, 0),)
@@ -451,8 +461,10 @@ class _Grid:
                 self.track_owner[layer - 1][(cell[0] + dx, cell[1] + dy)] = net
 
     def add_via(self, net: str, ix: int, iy: int) -> None:
-        radius = self.via_diameter / 2.0 + self.track_width / 2.0 + self.clearance
-        for layer in _LAYERS:
+        # A foreign via centre must stay a full via-diameter + clearance away:
+        # the DRC checks copper-ring to copper-ring, not only drill to drill.
+        radius = self.via_diameter + self.clearance + 0.5
+        for layer in self.layers:
             for cell in self._cells_within(self.coord(ix), self.coord(iy), radius):
                 self.via_keepout[layer - 1][cell] = net
 
@@ -677,12 +689,23 @@ class Router:
         priority_nets: Iterable[str] = (),
         max_ripup_victims: int = 3,
         max_expanded: int = MAX_EXPANDED,
+        net_widths: dict[str, float] | None = None,
+        copper_layers: Iterable[int] | None = None,
     ) -> None:
         self.raw_pads = pads
         self.track_width = float(track_width)
         # The last few mil from a pad centre to the first grid node are a pad
         # escape stub; a slightly narrower stub keeps dense connectors legal.
         self.stub_width = float(stub_width) if stub_width else float(track_width)
+        #: high-current nets may use a wider track than the default.  The grid
+        #: keeps obstacles inflated by the widest track so a wide power track is
+        #: still spacing-safe; each net gets its own segment width.
+        self.net_widths = {
+            str(name).strip().lower(): float(width)
+            for name, width in (net_widths or {}).items()
+            if str(name).strip() and float(width or 0) > 0
+        }
+        grid_track_width = max([self.track_width, *self.net_widths.values()])
         self.clearance = float(clearance)
         self.via_hole = float(via_hole)
         self.via_diameter = float(via_diameter)
@@ -691,15 +714,17 @@ class Router:
         self.priority_nets = {str(name).strip().lower() for name in priority_nets}
         self.max_ripup_victims = max(1, int(max_ripup_victims))
         self.max_expanded = max(1000, int(max_expanded))
+        self.copper_layers = tuple(int(layer) for layer in (copper_layers or _LAYERS))
         self.grid = _Grid(
             *board,
             pads,
             grid=grid,
-            track_width=track_width,
+            track_width=grid_track_width,
             clearance=clearance,
             via_hole=via_hole,
             via_diameter=via_diameter,
             edge_margin=edge_margin,
+            copper_layers=self.copper_layers,
         )
         self.log: list[str] = []
         self._net_state: dict[str, dict[str, Any]] = {}
@@ -708,6 +733,10 @@ class Router:
         for pad in pads:
             if pad["net"]:
                 self._nets.setdefault(pad["net"], []).append(pad)
+
+    def net_width(self, net: str) -> float:
+        """Track width for one net (high-current nets may be wider)."""
+        return self.net_widths.get(str(net).strip().lower(), self.track_width)
 
     # -- pad escape -----------------------------------------------------
     def _pad_candidates(self, pad: dict[str, Any]) -> list[dict[str, Any]]:
@@ -827,6 +856,8 @@ class Router:
         skipped = []
         if not self.include_poured_nets:
             skipped = sorted(n for n in self._nets if n.strip().lower() in POURED_NETS)
+        #: True when copper-pour nets (GND) were excluded from A* routing.
+        gnd_skipped = bool(skipped)
         routed_names: list[str] = []
         failed: dict[str, dict[str, Any]] = {}
         if self.include_poured_nets:
@@ -960,7 +991,14 @@ class Router:
                     continue
                 seen_via.add(key)
                 vias.append(dict(via))
-                per_net_vias[net] = per_net_vias.get(net, 0) + 1
+        # A via centre must keep via-diameter + clearance from every other via
+        # centre (copper ring to copper ring).  Redundant same-net duplicates are
+        # dropped; a cross-net pair that still violates is reported instead of
+        # being silently kept.
+        vias, dropped_duplicate_vias, via_spacing_conflicts = self._finalize_vias(vias)
+        for via in vias:
+            net = str(via["net"])
+            per_net_vias[net] = per_net_vias.get(net, 0) + 1
 
         routed_report: list[dict[str, Any]] = []
         for net in sorted(routed_names):
@@ -993,6 +1031,12 @@ class Router:
 
         stats = {
             "pad_count": sum(1 for p in self.raw_pads if p["net"]),
+            "poured_nets_skipped": list(skipped),
+            "gnd_skipped": gnd_skipped,
+            "dropped_duplicate_vias": dropped_duplicate_vias,
+            "via_spacing_conflicts": via_spacing_conflicts,
+            "wide_net_count": len(self.net_widths),
+            "wide_nets_mil": {name: _round_mil(width) for name, width in sorted(self.net_widths.items())},
             "obstacle_pads": sum(1 for p in self.raw_pads if not p["net"]),
             "nets_total": len(self._nets),
             "nets_routed": len(routed_names),
@@ -1019,6 +1063,13 @@ class Router:
         return {
             "ok": stats["nets_failed"] == 0 and stats["segments"] > 0,
             "engine": "agent",
+            "gnd_skipped": gnd_skipped,
+            "poured_nets": list(skipped),
+            "poured_net_policy": (
+                "GND 不参与 A* 布线，GND 焊盘只作为其它网络的障碍保留；GND 由铺铜/孤岛过孔连接"
+                if gnd_skipped
+                else "include_poured_nets=True：铺铜网络也由 agent 走线连接"
+            ),
             "grid_mil": self.grid.grid,
             "track_width_mil": self.track_width,
             "clearance_mil": self.clearance,
@@ -1154,7 +1205,7 @@ class Router:
                     step += OWN_TRACK_COST
                 step += LAYER_COST.get(layer, 0.0)
                 neighbours.append((nx, ny, layer, d, step))
-            for other in _LAYERS:
+            for other in grid.layers:
                 if other == layer:
                     continue
                 if not grid.via_allowed(net, cx, cy):
@@ -1288,11 +1339,16 @@ class Router:
                 if cleaned and abs(cleaned[-1][0] - point[0]) < 0.01 and abs(cleaned[-1][1] - point[1]) < 0.01:
                     continue
                 cleaned.append(point)
-            points = _simplify(cleaned)
+            # Do not merge across the grid/non-grid boundary here: a high
+            # current net's grid run must keep its wide width while the last
+            # few mil from the pad stay a thin escape stub.  Collinear pieces of
+            # equal width are merged later by ``_merge_collinear``.
+            points = cleaned
             for a, b in zip(points, points[1:]):
                 if abs(a[0] - b[0]) < 0.01 and abs(a[1] - b[1]) < 0.01:
                     continue
-                width = self.track_width if (is_grid_point(a) and is_grid_point(b)) else self.stub_width
+                net_width = self.net_width(net)
+                width = net_width if (is_grid_point(a) and is_grid_point(b)) else min(self.stub_width, net_width)
                 segments.append(
                     {
                         "net": net,
@@ -1387,7 +1443,10 @@ class Router:
                 if _point_seg_distance(vx, vy, (other["x1"], other["y1"]), (other["x2"], other["y2"])) - half_via - float(other["width"]) / 2.0 < self.clearance - 0.01:
                     conflicts += 1
             for other in foreign_vias:
-                if math.hypot(vx - other["x"], vy - other["y"]) - half_hole - half_hole < hole_keep - 0.01:
+                # Copper-ring to copper-ring (not only drill to drill): the
+                # board DRC flags overlapping via rings even when the drills
+                # themselves are apart.
+                if math.hypot(vx - other["x"], vy - other["y"]) - self.via_diameter < self.clearance - 0.01:
                     conflicts += 1
         return conflicts
 
@@ -1404,7 +1463,9 @@ class Router:
             ni, vi = all_vias[i]
             for j in range(i + 1, len(all_vias)):
                 nj, vj = all_vias[j]
-                if math.hypot(vi["x"] - vj["x"], vi["y"] - vj["y"]) - self.via_hole < hole_keep - 0.01:
+                center = math.hypot(vi["x"] - vj["x"], vi["y"] - vj["y"])
+                # Both rules apply: hole-to-hole and copper-ring to copper-ring.
+                if center - self.via_hole < hole_keep - 0.01 or center - self.via_diameter < self.clearance - 0.01:
                     bad.add(ni)
                     bad.add(nj)
         return bad
@@ -1452,6 +1513,35 @@ class Router:
         self.grid.clear_dynamic()
         for state in self._net_state.values():
             self._mark_state(state)
+
+    def _finalize_vias(self, vias: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int, int]:
+        """Enforce via-to-via copper spacing on the final via list.
+
+        Returns ``(kept, dropped_same_net_duplicates, cross_net_conflicts)``.
+        Same-net vias closer than ``via_diameter + clearance`` are redundant
+        (the remaining one carries the connection); a close pair of *different*
+        nets is counted and reported instead of being quietly accepted.
+        """
+        min_center = self.via_diameter + self.clearance - 0.01
+        kept: list[dict[str, Any]] = []
+        dropped = 0
+        conflicts = 0
+        for via in sorted(
+            vias,
+            key=lambda v: (str(v.get("net")), round(float(v.get("x")), 2), round(float(v.get("y")), 2)),
+        ):
+            neighbours = [
+                other
+                for other in kept
+                if math.hypot(float(via["x"]) - other["x"], float(via["y"]) - other["y"]) < min_center
+            ]
+            if neighbours:
+                if all(str(other["net"]) == str(via["net"]) for other in neighbours):
+                    dropped += 1
+                    continue
+                conflicts += len(neighbours)
+            kept.append(via)
+        return kept, dropped, conflicts
 
     # -- rip-up ---------------------------------------------------------
     def _ripup_retry(self, net: str) -> dict[str, Any] | None:
@@ -1528,6 +1618,8 @@ def route_board(
     priority_nets: Iterable[str] = (),
     max_ripup_victims: int = 3,
     max_expanded: int = MAX_EXPANDED,
+    net_widths: dict[str, float] | None = None,
+    copper_layers: Iterable[int] | None = None,
 ) -> dict[str, Any]:
     """Route a whole board from real pad positions.
 
@@ -1536,7 +1628,8 @@ def route_board(
     ``app.eda_pcb`` plus the honest report (``route_log`` / ``routed_nets`` /
     ``failed_nets``).
     """
-    clean_pads = normalize_pads(pads)
+    copper = tuple(int(layer) for layer in (copper_layers or _LAYERS))
+    clean_pads = normalize_pads(pads, layers=copper)
     router = Router(
         clean_pads,
         (float(x0), float(y0), float(x0) + float(width), float(y0) + float(height)),
@@ -1552,6 +1645,8 @@ def route_board(
         priority_nets=priority_nets,
         max_ripup_victims=max_ripup_victims,
         max_expanded=max_expanded,
+        net_widths=net_widths,
+        copper_layers=copper,
     )
     result = router.route()
     result["pads"] = [

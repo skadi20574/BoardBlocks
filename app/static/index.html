@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#050708">
+  <link rel="icon" href="data:,">
   <title>BoardBlocks · 飞线计划</title>
   <link rel="stylesheet" href="/static/styles.css">
   <script>
@@ -55,7 +56,7 @@
         <p class="project-board-note" id="projectBoardNote" hidden></p>
         <div class="project-board-body" id="projectBoardBody"></div>
         <footer class="project-board-foot">
-          <span id="projectBoardHint">拖动项目到文件夹可移动 · 右键项目或 ⋯ 打开菜单</span>
+          <span id="projectBoardHint">拖拽移动 · 右键打开菜单</span>
           <button class="link-btn" id="projectBoardRefresh" type="button">刷新</button>
         </footer>
       </div>
@@ -73,13 +74,16 @@
         <span class="theme-toggle-icon" id="themeToggleIcon" aria-hidden="true">☀</span>
         <span id="themeToggleLabel">浅色</span>
       </button>
+      <button class="btn ghost" id="projectSettingsBtn" type="button"
+        title="项目设置：存储目录 / 设计规则" disabled>项目设置</button>
       <button class="btn ghost" id="newProjectBtn">新建项目</button>
-      <button class="btn ghost" id="settingsBtn">模型设置</button>
+      <button class="btn ghost" id="settingsBtn">设置</button>
     </div>
   </header>
 
   <div class="project-context-menu" id="projectContextMenu" role="menu" aria-label="项目操作" hidden>
     <span class="context-title" id="projectContextTitle"></span>
+    <button type="button" role="menuitem" data-project-action="settings">项目设置…</button>
     <button type="button" role="menuitem" data-project-action="rename">重命名</button>
     <button type="button" role="menuitem" data-project-action="move">移动到文件夹…</button>
     <button type="button" role="menuitem" class="danger" data-project-action="delete">删除项目…</button>
@@ -118,8 +122,8 @@
         <div class="mini-note">
           <span class="spark"></span>
           <div>
-            <strong>LOCAL SESSION / P0</strong>
-            <small>结构 / 阶段门 / 可视化真实<br>EDA 写入与 DRC 在 P1 接入</small>
+            <strong>LOCAL WORKBENCH</strong>
+            <small>项目数据只写本机</small>
           </div>
         </div>
       </div>
@@ -141,7 +145,6 @@
         <div class="panel chat-panel">
           <div class="panel-head">
             <div>
-              <span class="eyebrow">INTAKE / DIALOGUE</span>
               <h2>设计对话</h2>
             </div>
             <span class="mode-badge" id="modeBadge">新手模式</span>
@@ -152,7 +155,8 @@
           <div class="tool-trace" id="toolTrace" hidden>
             <button class="tool-trace-toggle" id="toolTraceToggle" type="button" aria-expanded="false">
               <span class="tool-trace-caret" id="toolTraceCaret">▸</span>
-              <span class="tool-trace-label">TOOLS / 工具调用</span>
+              <span class="tag tag-tool">TOOLS</span>
+              <span class="tool-trace-label">工具调用</span>
               <span class="tool-trace-latest" id="toolTraceLatest">等待工具</span>
               <span class="tool-trace-meta" id="toolTraceMeta"></span>
             </button>
@@ -162,7 +166,8 @@
           <div class="agent-strip collapsed" id="agentStrip" hidden>
             <button class="agent-group-toggle" id="agentGroupToggle" type="button" aria-expanded="false">
               <span class="agent-group-caret" id="agentGroupCaret">▸</span>
-              <span class="agent-group-label">SUBAGENTS / 子代理</span>
+              <span class="tag tag-agent">AGENTS</span>
+              <span class="agent-group-label">子代理</span>
               <span class="agent-group-latest" id="agentGroupLatest">暂无输出</span>
               <span class="agent-group-meta" id="agentGroupMeta"></span>
             </button>
@@ -198,7 +203,12 @@
               <span class="runtime-live-dot"></span>
               <strong id="runtimeModel">Demo Agent</strong>
               <span class="runtime-target" id="runtimeTarget">TARGET DeepSeek-V4.1-Flash</span>
-              <span class="runtime-effort" id="runtimeEffort">MAX</span>
+              <div class="reasoning-switch" id="reasoningSwitch" role="group" aria-label="思考深度">
+                <button type="button" data-effort="max" class="active" title="Max：最深思考（provider 不支持时自动降级）">Max</button>
+                <button type="button" data-effort="high" title="High：平衡">High</button>
+                <button type="button" data-effort="low" title="Low：轻量">Low</button>
+                <button type="button" data-effort="off" title="Off：不发送思考参数">Off</button>
+              </div>
               <span class="runtime-mode" id="runtimeMode">DEMO</span>
               <button class="perm-btn" id="permissionBtn" type="button" title="查看本轮权限" aria-label="查看本轮权限">
                 <svg viewBox="0 0 16 16" aria-hidden="true">
@@ -229,7 +239,6 @@
         <div class="panel inspector">
           <div class="panel-head">
             <div>
-              <span class="eyebrow">ARTIFACTS</span>
               <h2>阶段产物</h2>
             </div>
             <span class="artifact-count" id="artifactCount">0 files</span>
@@ -239,7 +248,6 @@
             <div class="empty">
               <div class="empty-mark">＋</div>
               <p>选择一个阶段查看产物</p>
-              <small>JSON / Markdown / CSV / SVG 会在这里预览</small>
             </div>
           </div>
           <div class="artifact-note" id="artifactNote"></div>
@@ -269,7 +277,11 @@
         </label>
       </div>
       <label>需求描述
-        <textarea id="newDescription" rows="6" placeholder="做一块 ESP32-S3 开发板：USB-C 供电，I2C OLED，蜂鸣器，两个按键…"></textarea>
+        <textarea id="newDescription" rows="5" placeholder="做一块 ESP32-S3 开发板：USB-C 供电，I2C OLED，蜂鸣器，两个按键…"></textarea>
+      </label>
+      <label>项目存储目录（可选）
+        <input id="newStorageDir" autocomplete="off" maxlength="240" placeholder="留空 = 应用数据目录；例如 D:\BoardBlocks\我的项目">
+        <small class="field-hint">项目 JSON、上传、嘉立创 EDA 工程和导出都放在该目录；非法路径会被拒绝。</small>
       </label>
       <div class="sample-row">
         <button class="sample" data-sample="esp32">ESP32-S3 环境监测</button>
@@ -283,48 +295,81 @@
   </div>
 
   <div class="modal-backdrop" id="settingsModal" hidden>
-    <div class="modal">
+    <div class="modal settings-modal">
       <div class="modal-head">
         <div>
-          <span class="eyebrow">MODEL PROVIDER</span>
-          <h2>模型设置</h2>
+          <span class="eyebrow">SETTINGS</span>
+          <h2>模型与设计规则</h2>
         </div>
         <button class="icon-btn" data-close="settingsModal" aria-label="关闭">×</button>
       </div>
-      <label>Provider
-        <select id="providerSelect">
-          <option value="demo">Demo（本地，无需 Key）</option>
-          <option value="deepseek">DeepSeek</option>
-          <option value="openai-compatible">OpenAI-compatible</option>
-        </select>
-      </label>
-      <label>Base URL
-        <input id="baseUrl" placeholder="https://api.deepseek.com">
-      </label>
-      <label>Model
-        <span class="model-row">
-          <input id="modelName" list="modelOptions" autocomplete="off" placeholder="deepseek-chat">
-          <button class="btn ghost model-load" id="loadModelsBtn" type="button">读取模型列表</button>
-        </span>
-        <datalist id="modelOptions"></datalist>
-      </label>
-      <p class="hint model-list-status" id="modelListStatus">可手填 Model；点“读取模型列表”尝试从 provider 的 /models 读取。</p>
-      <label>思考深度
-        <select id="reasoningSelect">
-          <option value="max">Max（最深）</option>
-          <option value="high">High</option>
-          <option value="low">Low</option>
-          <option value="off">Off（关闭思考参数）</option>
-        </select>
-      </label>
-      <div class="settings-current" id="settingsCurrent"></div>
-      <label>API Key
-        <input id="apiKey" type="password" placeholder="已配置；留空表示不修改">
-      </label>
-      <p class="hint" id="storageHint">Key 使用 Windows DPAPI 加密保存在本机用户目录，不写入项目或 Git；重启/升级后仍保留。</p>
+      <div class="settings-grid">
+        <section class="settings-section">
+          <h3>模型</h3>
+          <label>Provider
+            <select id="providerSelect">
+              <option value="demo">Demo（本地，无需 Key）</option>
+              <option value="deepseek">DeepSeek</option>
+              <option value="openai-compatible">OpenAI-compatible</option>
+            </select>
+          </label>
+          <label>Base URL
+            <input id="baseUrl" placeholder="https://api.deepseek.com">
+          </label>
+          <label>Model
+            <span class="model-row">
+              <input id="modelName" list="modelOptions" autocomplete="off" placeholder="deepseek-chat">
+              <button class="btn ghost model-load" id="loadModelsBtn" type="button">读取列表</button>
+            </span>
+            <datalist id="modelOptions"></datalist>
+          </label>
+          <p class="hint model-list-status" id="modelListStatus">可手填 Model，或点“读取列表”。</p>
+          <label>API Key
+            <input id="apiKey" type="password" placeholder="已配置；留空表示不修改">
+          </label>
+          <p class="hint" id="storageHint">Key 使用 Windows DPAPI 加密保存在本机。</p>
+          <div class="settings-current" id="settingsCurrent"></div>
+        </section>
+        <section class="settings-section">
+          <h3>设计规则 <span class="tag tag-muted">新项目默认</span></h3>
+          <p class="settings-note">推理深度不在这里：直接点对话框状态栏的 Max / High / Low / Off。</p>
+          <label class="switch-row">
+            <input type="checkbox" id="designSixLayers">
+            <span class="switch-track" aria-hidden="true"></span>
+            <span class="switch-copy">
+              <strong>允许 6 层及以上 PCB</strong>
+              <small>默认关闭。关闭时 6 层建议会被限制为 4 层，PCB 生成会拒绝 6 层。</small>
+            </span>
+          </label>
+          <label class="switch-row">
+            <input type="checkbox" id="designBlindVias">
+            <span class="switch-track" aria-hidden="true"></span>
+            <span class="switch-copy">
+              <strong>允许盲埋孔</strong>
+              <small>默认关闭。当前生成器只打过孔，开启仅记录规划偏好，不会伪造盲埋孔。</small>
+            </span>
+          </label>
+          <label class="switch-row">
+            <input type="checkbox" id="designStampHoles">
+            <span class="switch-track" aria-hidden="true"></span>
+            <span class="switch-copy">
+              <strong>允许邮票孔 / 拼板</strong>
+              <small>默认关闭。制造包生成器尚未实现拼板，开启仅记录规划偏好。</small>
+            </span>
+          </label>
+          <label class="switch-row">
+            <input type="checkbox" id="designTestPoints" checked>
+            <span class="switch-track" aria-hidden="true"></span>
+            <span class="switch-copy">
+              <strong>绘制测试点</strong>
+              <small>默认开启。方案 B：原理图 TP 符号/位号、BOM TP 行、PCB 1 mm 单焊盘顶层 SMD（无孔、成排、丝印）。</small>
+            </span>
+          </label>
+        </section>
+      </div>
       <div class="modal-actions">
-        <button class="btn ghost" id="clearKeyBtn">清空 Key</button>
-        <button class="btn primary" id="saveSettingsBtn">保存</button>
+        <button class="btn ghost" id="clearKeyBtn" type="button">清空 Key</button>
+        <button class="btn primary" id="saveSettingsBtn" type="button">保存设置</button>
       </div>
     </div>
   </div>
@@ -340,10 +385,7 @@
       </div>
       <div id="mcuModalBody"></div>
       <p class="mcu-modal-error" id="mcuModalError" hidden></p>
-      <p class="hint" id="mcuModalHint">
-        主控不会自动替换。只有精确 MPN/LCSC 命中嘉立创 EDA 系统库，或你明确上传符号后，生成器才会落位。
-        操作按钮固定在视口底部。
-      </p>
+      <p class="hint" id="mcuModalHint">主控不会自动替换；只有精确 MPN/LCSC 命中系统库或明确上传符号后才落位。</p>
     </div>
   </div>
 
@@ -363,7 +405,7 @@
       </div>
       <button class="icon-btn" data-close="outlineModal" aria-label="关闭">×</button>
     </div>
-    <p class="hint">用自然语言描述尺寸、圆角、M3 孔和接口方向。解析后先预览，确认前不会生成 PCB。</p>
+    <p class="hint">自然语言或 DXF 解析后先预览；确认前不会生成 PCB。</p>
     <textarea id="outlineText" class="outline-text" rows="5" placeholder="正方形 50×50mm，圆角半径 5mm；距边角 5mm 打 4 个 M3 金属化螺丝孔；USB-C 在右边，泵和传感器接口在下边。"></textarea>
     <div class="outline-upload-row">
       <label class="outline-upload-label">或上传 DXF / 板框 JSON
@@ -405,7 +447,7 @@
       </div>
       <button class="icon-btn" data-close="feasibilityModal" aria-label="关闭">×</button>
     </div>
-    <p class="hint">默认优先 2 层；只有密度、参考平面或高速接口确实需要时才建议 4/6 层。建议不替代你的机械约束。</p>
+    <p class="hint">默认优先 2 层；6 层建议需要项目设置允许。建议不替代你的机械约束。</p>
     <div id="feasibilityBody"></div>
     <p class="mcu-modal-error" id="feasibilityError" hidden></p>
     <div class="outline-actions">
@@ -415,7 +457,66 @@
   </div>
 </div>
 
-<div class="modal-backdrop" id="promptModal" hidden>
+<div class="modal-backdrop" id="projectSettingsModal" hidden>
+    <div class="modal settings-modal">
+      <div class="modal-head">
+        <div>
+          <span class="eyebrow">PROJECT SETTINGS</span>
+          <h2>项目设置</h2>
+        </div>
+        <button class="icon-btn" data-close="projectSettingsModal" aria-label="关闭">×</button>
+      </div>
+      <div class="settings-grid">
+        <section class="settings-section">
+          <h3>存储目录</h3>
+          <p class="settings-note">项目 JSON、上传、嘉立创 EDA 工程与导出都写入该目录；留空使用默认数据目录。</p>
+          <label>物理目录
+            <input id="projectStoragePath" autocomplete="off" maxlength="240" placeholder="D:\BoardBlocks\我的项目">
+          </label>
+          <div class="storage-paths" id="projectStoragePaths"></div>
+          <label class="switch-row">
+            <input type="checkbox" id="projectStorageMigrate" checked>
+            <span class="switch-track" aria-hidden="true"></span>
+            <span class="switch-copy">
+              <strong>迁移现有文件</strong>
+              <small>开启：现有 JSON / 上传 / EDA / 导出一起迁移。关闭：仅新文件写入新目录，旧文件保留且继续可用。</small>
+            </span>
+          </label>
+          <p class="modal-error" id="projectStorageError" hidden></p>
+        </section>
+        <section class="settings-section">
+          <h3>设计规则</h3>
+          <label class="switch-row">
+            <input type="checkbox" id="projectAllowSixLayers">
+            <span class="switch-track" aria-hidden="true"></span>
+            <span class="switch-copy"><strong>允许 6 层及以上 PCB</strong><small>默认关闭。</small></span>
+          </label>
+          <label class="switch-row">
+            <input type="checkbox" id="projectAllowBlindVias">
+            <span class="switch-track" aria-hidden="true"></span>
+            <span class="switch-copy"><strong>允许盲埋孔</strong><small>默认关闭；生成器暂只打过孔。</small></span>
+          </label>
+          <label class="switch-row">
+            <input type="checkbox" id="projectAllowStampHoles">
+            <span class="switch-track" aria-hidden="true"></span>
+            <span class="switch-copy"><strong>允许邮票孔 / 拼板</strong><small>默认关闭；制造包暂未实现拼板。</small></span>
+          </label>
+          <label class="switch-row">
+            <input type="checkbox" id="projectAllowTestPoints" checked>
+            <span class="switch-track" aria-hidden="true"></span>
+            <span class="switch-copy"><strong>绘制测试点</strong><small>默认开启；关闭后不生成 TP 位号 / BOM 行 / PCB 焊盘。</small></span>
+          </label>
+        </section>
+      </div>
+      <p class="modal-error" id="projectSettingsError" hidden></p>
+      <div class="modal-actions">
+        <button class="btn ghost" data-close="projectSettingsModal" type="button">取消</button>
+        <button class="btn primary" id="saveProjectSettingsBtn" type="button">保存项目设置</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="promptModal" hidden>
     <div class="modal modal-small" role="dialog" aria-modal="true" aria-labelledby="promptTitle">
       <div class="modal-head">
         <div>

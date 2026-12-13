@@ -2,7 +2,7 @@ const DISMISS_KEY = "boardblocks.notice.dismissed";
 const RAIL_KEY = "boardblocks.rail.collapsed";
 const THEME_KEY = "boardblocks.theme";
 const FOLDER_OPEN_KEY = "boardblocks.folders.closed";
-const NOTICE_LIMIT = 8;
+const NOTICE_LIMIT = 5;
 
 const state = {
   health: null,
@@ -28,6 +28,7 @@ const state = {
   gateNotice: null,
   notices: [],
   noticeSeq: 0,
+  effortSaving: false,
   dismissed: new Set(loadDismissed()),
   agentView: null,
   agentGroupOpen: false,
@@ -155,20 +156,70 @@ function removeNoticesBySource(source) {
   }
 }
 
+function normalizedNoticeKey(notice) {
+  const raw = String(notice.summary || notice.text || "").replace(/\s+/g, " ").trim();
+  return `auto:${notice.source || "toast"}:${notice.level || "info"}:${raw}`;
+}
+
+function noticeHistory(item) {
+  return Array.isArray(item.items) ? item.items : [];
+}
+
+function mergeNoticeInto(existing, notice) {
+  const prevCount = Number(existing.count) || 1;
+  const summary = String(notice.summary || notice.text || "").replace(/\s+/g, " ").trim();
+  const detail = String(notice.detail || notice.text || "").trim();
+  const history = noticeHistory(existing).slice(-4);
+  if (summary || detail) {
+    history.push({ summary: summary || existing.summary || "", detail, time: notice.time || clockLabel() });
+  }
+  Object.assign(existing, { ...notice, key: existing.key });
+  existing.count = prevCount + 1;
+  existing.items = history;
+  existing.at = Date.now();
+  existing.time = notice.time || clockLabel();
+  if (existing.timer) clearTimeout(existing.timer);
+  if (existing.ttl) {
+    existing.timer = setTimeout(() => {
+      removeNotice(existing.id);
+      renderNotices();
+    }, existing.ttl);
+  }
+  return existing;
+}
+
 function upsertNotice(notice) {
-  const key = notice.key || `notice:${++state.noticeSeq}`;
+  const key = notice.key || normalizedNoticeKey(notice);
   const existing = state.notices.find((item) => item.key === key);
   if (existing) {
-    Object.assign(existing, { ...notice, key });
-    return existing;
+    // Same stable key (gate/EDA/MCU/reasoning) only refreshes the content; an
+    // auto-keyed identical toast accumulates a counter instead of stacking.
+    if (notice.key) {
+      Object.assign(existing, { ...notice, key });
+      return existing;
+    }
+    return mergeNoticeInto(existing, notice);
   }
   const item = {
     id: notice.id || `notice:${++state.noticeSeq}`,
     at: notice.at || Date.now(),
     time: notice.time || clockLabel(),
+    count: 1,
+    items: [],
     ...notice,
     key,
   };
+  // Merge same-type informational notices (e.g. repeated stream/artifact
+  // updates) into the newest matching card so the stack never piles up.
+  if (!notice.key && !notice.sticky && notice.level !== "danger") {
+    const sibling = state.notices.find(
+      (row) => !row.sticky
+        && row.source === (notice.source || "toast")
+        && row.level === (notice.level || "info")
+        && row.count,
+    );
+    if (sibling) return mergeNoticeInto(sibling, notice);
+  }
   state.notices.unshift(item);
   while (state.notices.length > NOTICE_LIMIT) {
     const index = state.notices.map((entry, i) => ({ entry, i })).reverse().find((row) => !row.entry.sticky)?.i;
@@ -192,7 +243,19 @@ function noticeSummary(notice) {
 }
 
 function noticeDetailText(notice) {
-  return String(notice.detail || notice.text || "").trim();
+  const main = String(notice.detail || notice.text || "").trim();
+  const history = noticeHistory(notice);
+  if (!history.length) return main;
+  const merged = history
+    .slice(0, -1)
+    .map((row, index) => `${index + 1}. ${row.summary || row.detail || ""}`)
+    .filter((line) => line.trim().length > 2);
+  const latest = history[history.length - 1] || {};
+  return [
+    main || latest.detail || "",
+    merged.length ? "合并的同类通知：" : "",
+    ...merged,
+  ].filter(Boolean).join("\n");
 }
 
 function renderNotices() {
@@ -217,7 +280,8 @@ function renderNotices() {
     return `
       <article class="notice-card" data-level="${esc(level)}" data-id="${esc(notice.id)}"
         title="${esc([notice.title, noticeDetailText(notice)].filter(Boolean).join("\n"))}">
-        <span class="notice-tag">${esc(notice.tag || LEVEL_LABEL[level] || "通知")}</span>
+        <span class="notice-tag tag tag-${esc(level)}">${esc(notice.tag || LEVEL_LABEL[level] || "通知")}</span>
+        ${Number(notice.count) > 1 ? `<span class="notice-count" title="已合并 ${notice.count} 条同类通知">×${notice.count}</span>` : ""}
         <span class="notice-summary">${esc(noticeSummary(notice))}</span>
         <span class="notice-time">${esc(notice.time || clockLabel(notice.at))}</span>
         ${action}
@@ -288,7 +352,7 @@ function dismissAllNotices() {
 
 function toast(message, level = "info", options = {}) {
   upsertNotice({
-    key: options.key || `toast:${++state.noticeSeq}`,
+    key: options.key || "",
     source: options.source || "toast",
     tag: options.tag || LEVEL_LABEL[level] || "通知",
     level,
@@ -1111,7 +1175,7 @@ function renderTop() {
   modelChip.innerHTML = `<i class="dot"></i> ${live ? `${esc(provider.toUpperCase())} · ${esc(effort)}` : "DEMO"}`;
   modelChip.title = [
     `模型：${s.model || "demo"}`,
-    `思考深度：${effort}`,
+    `思考深度：${effort}（在对话框状态栏切换）`,
     hasKey ? "" : "未配置 Key",
   ].filter(Boolean).join(" · ");
 
@@ -1144,6 +1208,13 @@ function renderTop() {
       : `${state.projects.length} 个项目`;
   }
   if (button) button.title = p ? `项目：${p.name} · 点击打开项目库` : "打开项目库";
+  const settingsBtn = $("#projectSettingsBtn");
+  if (settingsBtn) {
+    settingsBtn.disabled = !p;
+    settingsBtn.title = p
+      ? `项目设置：存储目录 / 设计规则${p.running ? "（生成中不可修改）" : ""}`
+      : "打开项目后可修改存储目录与设计规则";
+  }
 }
 
 function renderStages() {
@@ -1163,7 +1234,7 @@ function renderStages() {
           <strong>${esc(stage.title)}</strong>
           <small>${esc(stage.en)}</small>
         </span>
-        <span class="stage-state"></span>
+        <span class="stage-tag tag tag-${esc(stage.status || "pending")}">${esc(STAGE_STATE_LABELS[stage.status] || stage.status || "待办")}</span>
       </button>`;
   }).join("");
   $$(".stage-item").forEach((el) => {
@@ -1264,16 +1335,69 @@ function formatCount(value) {
   return String(n);
 }
 
+function reasoningEffort() {
+  return String(state.settings?.reasoning_effort || "max").toLowerCase();
+}
+
+function renderReasoningSwitch(effort = reasoningEffort()) {
+  const value = REASONING_LABELS[effort] ? effort : "max";
+  $$("#reasoningSwitch button").forEach((button) => {
+    const active = button.dataset.effort === value;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+    button.disabled = state.effortSaving;
+  });
+  const switchEl = $("#reasoningSwitch");
+  if (switchEl) switchEl.dataset.effort = value;
+}
+
+async function setReasoningEffort(effort) {
+  const next = REASONING_LABELS[effort] ? effort : "max";
+  if (state.effortSaving) return;
+  if (next === reasoningEffort()) return;
+  const previous = reasoningEffort();
+  state.effortSaving = true;
+  state.settings = { ...(state.settings || {}), reasoning_effort: next };
+  renderReasoningSwitch(next);
+  try {
+    const res = await api("/api/settings/reasoning", {
+      method: "POST",
+      body: JSON.stringify({ reasoning_effort: next }),
+    });
+    state.settings = { ...(state.settings || {}), ...res, reasoning_effort: res.reasoning_effort || next };
+    if (state.health) state.health.provider = { ...(state.health.provider || {}), ...(state.settings || {}) };
+    renderTop();
+    renderRuntime();
+    toast(`思考深度 ${effortLabel(next)}`, "info", {
+      source: "reasoning",
+      tag: "思考深度",
+      ttl: 2600,
+      summary: `思考深度已切换为 ${effortLabel(next)}`,
+      detail: [
+        `当前：${effortLabel(next)}`,
+        "切换只影响之后发给模型的请求；不修改模型、Base URL 或 Key。",
+        next === "off" ? "Off：不发送思考参数。" : "",
+      ].filter(Boolean).join("\n"),
+    });
+  } catch (err) {
+    state.settings = { ...(state.settings || {}), reasoning_effort: previous };
+    renderReasoningSwitch(previous);
+    renderTop();
+    toast(`思考深度切换失败：${err.message}`, "danger", { summary: `思考深度切换失败：${err.message}` });
+  } finally {
+    state.effortSaving = false;
+    renderReasoningSwitch(reasoningEffort());
+  }
+}
+
 function renderRuntime() {
   const r = state.project?.runtime;
   const settings = state.settings || {};
   if (!r) {
     const live = !!settings.has_key && (settings.provider || "demo") !== "demo";
-    const effort = effortLabel(settings.reasoning_effort);
     $("#runtimeModel").textContent = live ? (settings.model || "Model") : "Demo Agent";
     $("#runtimeTarget").textContent = `TARGET ${settings.model || "demo"}`;
-    $("#runtimeEffort").textContent = effort;
-    $("#runtimeEffort").title = `思考深度：${effort}（请求按 provider 适配）`;
+    renderReasoningSwitch(reasoningEffort());
     $("#runtimeMode").textContent = live ? "LIVE" : "DEMO";
     $("#runtimeMode").className = `runtime-mode${live ? " live" : ""}`;
     $("#runtimeRounds").textContent = "0";
@@ -1287,14 +1411,11 @@ function renderRuntime() {
   }
   const model = r.model || {};
   const session = r.session || {};
-  const effort = model.effort || effortLabel(model.reasoning_effort || settings.reasoning_effort);
   const modelName = model.model || settings.model || model.display || "Demo Agent";
   $("#runtimeModel").textContent = model.demo ? "Demo Agent" : modelName;
   $("#runtimeModel").title = model.demo ? "Demo 模式，无模型调用" : `当前模型：${modelName}`;
   $("#runtimeTarget").textContent = `TARGET ${model.demo ? (model.target || "demo") : modelName}`;
-  $("#runtimeEffort").textContent = String(effort || "Max");
-  $("#runtimeEffort").title = `思考深度：${effort || "Max"}（请求按 provider 适配；不支持时自动降级）`;
-  $("#runtimeEffort").dataset.effort = String(model.reasoning_effort || settings.reasoning_effort || "max");
+  renderReasoningSwitch(reasoningEffort());
   $("#runtimeMode").textContent = model.demo ? "DEMO" : "LIVE";
   $("#runtimeMode").className = `runtime-mode${model.demo ? "" : " live"}`;
   $("#runtimeRounds").textContent = formatCount(session.rounds);
@@ -1322,7 +1443,7 @@ function agentMessageHtml(agent, entry) {
   return `
     <div class="agent-group-msg">
       <div class="who">${esc(agent.name || agent.id)}${message.provider ? ` · ${esc(message.provider)}` : ""}</div>
-      <div class="text">${inlineMarkdown(esc(entry.text))}</div>
+      <div class="text md">${markdown(entry.text)}</div>
       <div class="meta">${esc(message.at || "")}${message.provider ? ` · ${esc(message.provider)}` : ""}</div>
     </div>`;
 }
@@ -1357,9 +1478,10 @@ function renderToolTrace() {
   el.classList.toggle("open", state.toolTraceOpen);
   const latest = rows[rows.length - 1];
   $("#toolTraceCaret").textContent = state.toolTraceOpen ? "▾" : "▸";
-  $("#toolTraceLatest").textContent = `${latest.agent} · ${latest.detail}`;
-  $("#toolTraceLatest").title = latest.detail;
-  $("#toolTraceMeta").textContent = `${rows.length} calls · ${state.toolTraceOpen ? "点击收起" : "点击展开"}`;
+  $("#toolTraceLatest").textContent = latest.detail;
+  $("#toolTraceLatest").title = `${latest.agent} · ${latest.detail}`;
+  $("#toolTraceMeta").textContent = `×${rows.length}`;
+  $("#toolTraceToggle").title = `${latest.agent} · ${latest.detail}\n最近一次工具调用；点击${state.toolTraceOpen ? "收起" : "查看"}全部`;
   const body = $("#toolTraceRows");
   body.hidden = !state.toolTraceOpen;
   if (!state.toolTraceOpen) {
@@ -1368,7 +1490,7 @@ function renderToolTrace() {
   }
   body.innerHTML = rows.map((row) => `
     <div class="tool-trace-row">
-      <span class="tt-agent">${esc(row.agent)}</span>
+      <span class="tag tag-tool">${esc(row.agent)}</span>
       <span class="tt-stage">${esc(row.stage || "—")}</span>
       <span class="tt-detail">${esc(row.detail)}</span>
     </div>`).join("");
@@ -1397,8 +1519,9 @@ function renderAgentStrip() {
   const statusText = running ? `${running} running` : errors ? `${errors} error` : "all done";
   const active = rows.find((row) => row.status === "running") || rows[0];
   const latest = String(active.current || "暂无输出").replace(/\s+/g, " ");
-  $("#agentGroupLatest").textContent = `${active.name || active.id} · ${latest}`;
-  $("#agentGroupMeta").textContent = `${rows.length} agents · ${statusText} · ${open ? "点击收起" : "点击展开全部文本"}`;
+  $("#agentGroupLatest").textContent = latest;
+  $("#agentGroupMeta").textContent = `×${rows.length}`;
+  $("#agentGroupToggle").title = `${active.name || active.id} · ${latest}\n${statusText}；点击${open ? "收起" : "展开全部文本"}`;
   $("#agentGroupLatest").title = latest;
   rowsEl.hidden = !open;
   if (!open) {
@@ -1414,7 +1537,7 @@ function renderAgentStrip() {
       <article class="agent-group-item" data-status="${esc(row.status || "done")}" data-agent-id="${esc(row.id)}">
         <div class="agent-item-head">
           <span class="agent-item-name">${esc(row.name || row.id)}</span>
-          <span class="agent-item-status">${esc(agentStatusLabel(row.status))}</span>
+          <span class="tag tag-${esc(row.status || "done")} agent-item-status">${esc(agentStatusLabel(row.status))}</span>
           <span class="agent-item-count">${msgs.length} 条文本${row.run_count ? ` · ${row.run_count} runs` : ""}</span>
           <button class="agent-item-open" type="button" data-agent-open="${esc(row.id)}">单独查看</button>
         </div>
@@ -1465,7 +1588,7 @@ function renderAgentView() {
   const messagesHtml = msgs.map((entry) => `
     <div class="agent-msg">
       <div class="who">${esc(agent.name || agent.id)}${entry.message.provider ? ` · ${esc(entry.message.provider)}` : ""}</div>
-      <div class="bubble">${inlineMarkdown(esc(entry.text))}</div>
+      <div class="bubble md">${markdown(entry.text)}</div>
       <div class="meta">${esc(entry.message.at || "")}${entry.message.provider ? ` · ${esc(entry.message.provider)}` : ""}</div>
     </div>`).join("");
   const log = $("#agentViewLog");
@@ -1493,7 +1616,7 @@ function streamMessageHtml(stream) {
           <span id="streamStatusText">${esc(stream.statusText || "规划中…")}</span>
           ${stream.statusPhase ? `<span class="stream-phase" id="streamStatusPhase">${esc(stream.statusPhase)}</span>` : ""}
         </div>
-        <div class="stream-text" id="streamAssistantText">${esc(stream.assistantText || "")}</div>
+        <div class="stream-text md" id="streamAssistantText">${markdown(stream.assistantText || "")}</div>
         <div class="stream-error-text" id="streamErrorText"${stream.error ? "" : " hidden"}>${esc(stream.error || "")}</div>
       </div>
     </div>`;
@@ -1505,7 +1628,12 @@ function updateStreamDom({ scroll = true } = {}) {
   const log = $("#chatLog");
   const stick = log ? log.scrollHeight - log.scrollTop - log.clientHeight < 160 : false;
   const text = $("#streamAssistantText");
-  if (text) text.textContent = stream.assistantText || "";
+  if (text) {
+    if (text.dataset.raw !== stream.assistantText) {
+      text.dataset.raw = stream.assistantText || "";
+      text.innerHTML = markdown(stream.assistantText || "");
+    }
+  }
   const statusText = $("#streamStatusText");
   if (statusText) statusText.textContent = stream.statusText || (stream.active ? "规划中…" : "已停止");
   const status = $("#streamStatus");
@@ -1567,7 +1695,8 @@ function renderChat() {
     const meta = localControl
       ? `<div class="meta">local control · no model call</div>`
       : (m.provider ? `<div class="meta">${esc(m.provider)}</div>` : "");
-    return `<div class="msg ${role}"><div class="who">${who}</div><div class="bubble">${inlineMarkdown(esc(m.content))}</div>${meta}</div>`;
+    const body = role === "assistant" ? markdown(m.content) : esc(m.content);
+    return `<div class="msg ${role}"><div class="who">${who}</div><div class="bubble${role === "assistant" ? " md" : ""}">${body}</div>${meta}</div>`;
   }).join("") + (stream ? streamMessageHtml(stream) : "");
   log.scrollTop = log.scrollHeight;
 }
@@ -1673,9 +1802,10 @@ function renderArtifact(artifact, view, note) {
 }
 
 function inlineMarkdown(text) {
-  return text
+  return String(text || "")
     .replace(/`([^`]+)`/g, "<code>$1</code>")
-    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
 }
 
 function markdown(text) {
@@ -1683,6 +1813,10 @@ function markdown(text) {
   const out = [];
   let list = false;
   let table = null;
+  let code = null;
+  const closeCode = () => {
+    if (code) { out.push(`<pre class="md-code"><code>${esc(code.lines.join("\n"))}</code></pre>`); code = null; }
+  };
   const closeList = () => { if (list) { out.push("</ul>"); list = false; } };
   const closeTable = () => {
     if (table) {
@@ -1692,6 +1826,13 @@ function markdown(text) {
   };
   for (const raw of lines) {
     const line = raw.trimEnd();
+    const fence = line.match(/^\s*```(.*)$/);
+    if (fence) {
+      if (code) closeCode();
+      else { closeList(); closeTable(); code = { lang: fence[1].trim(), lines: [] }; }
+      continue;
+    }
+    if (code) { code.lines.push(raw); continue; }
     if (/^\|/.test(line)) {
       closeList();
       const cells = line.replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
@@ -1704,6 +1845,7 @@ function markdown(text) {
     }
     closeTable();
     if (!line.trim()) { closeList(); continue; }
+    if (/^(-{3,}|\*{3,})$/.test(line.trim())) { closeList(); out.push(`<hr>`); continue; }
     const h = line.match(/^(#{1,4})\s+(.*)$/);
     if (h) { closeList(); out.push(`<h${Math.min(4, h[1].length + 1)}>${inlineMarkdown(esc(h[2]))}</h${Math.min(4, h[1].length + 1)}>`); continue; }
     if (/^[-*]\s+/.test(line)) {
@@ -1717,6 +1859,7 @@ function markdown(text) {
   }
   closeList();
   closeTable();
+  closeCode();
   return out.join("");
 }
 
@@ -1780,6 +1923,7 @@ async function selectProject(id, { clearNotices = true } = {}) {
     state.mcuSelection = null;
     state.pendingEdaRegen = false;
     $("#mcuModal").hidden = true;
+    $("#projectSettingsModal").hidden = true;
     // A real project switch (or re-detect) re-arms dismissed notices; a plain
     // page reload keeps the "closed for this session" decision.
     if (clearNotices) clearDismissals(["gate:", "eda:", "mcu:", "mcu-result:"]);
@@ -1819,6 +1963,9 @@ const STAGE_LABELS = {
   schematic: "原理图", pcb: "PCB", fab: "制造包", bringup: "上电测试",
 };
 const PROJECT_STATUS_LABELS = { draft: "草稿", running: "生成中", done: "完成", failed: "失败" };
+const STAGE_STATE_LABELS = {
+  pending: "待办", running: "进行中", done: "已完成", approved: "已通过", failed: "失败",
+};
 
 function normalizeProjectList(data) {
   if (Array.isArray(data)) return { projects: data.filter((item) => item && item.id), folders: null };
@@ -1888,6 +2035,7 @@ function projectMeta(project) {
   if (project.running) bits.push("生成中");
   else if (project.status) bits.push(PROJECT_STATUS_LABELS[project.status] || project.status);
   if (Number.isFinite(Number(project.artifact_count))) bits.push(`${Number(project.artifact_count)} 产物`);
+  if (project.storage_custom) bits.push("自定义目录");
   if (project.updated_at) {
     try {
       bits.push(new Date(project.updated_at).toLocaleString("zh-CN", {
@@ -2032,6 +2180,123 @@ function closeProjectContextMenu() {
 function closeBlockingPanels() {
   closeProjectContextMenu();
   closeProjectBoard();
+}
+
+/* --- project settings: physical storage + design rules ---------------------- */
+
+function storagePathRows(storage) {
+  if (!storage) return "";
+  const rows = [
+    ["项目 JSON", storage.project_file],
+    ["上传文件", storage.uploads_dir],
+    ["EDA 工程", storage.eda_dir],
+    ["导出 / Gerber", storage.exports_dir],
+  ].filter(([, value]) => value);
+  const link = storage.eda_link || {};
+  const linkNote = storage.custom
+    ? (link.ok ? `EDA 目录已链接到自定义目录` : `EDA 链接不可用：${link.error || "unknown"}（EDA 文件仍在默认目录）`)
+    : "使用默认数据目录（现有项目兼容）";
+  return `<div class="storage-row-note">${esc(linkNote)}</div>` + rows.map(([label, value]) => `
+    <div class="storage-row"><span>${esc(label)}</span><code title="${esc(value)}">${esc(value)}</code></div>`).join("");
+}
+
+function openProjectSettings(projectId = null) {
+  const project = projectId ? projectById(projectId) || state.project : state.project;
+  if (!project) return;
+  if (String(state.project?.id) !== String(project.id)) {
+    selectProject(project.id).then(() => openProjectSettings(null)).catch(() => {});
+    return;
+  }
+  const storage = project.project_storage || {};
+  $("#projectStoragePath").value = storage.custom ? storage.dir || "" : "";
+  $("#projectStoragePath").placeholder = storage.default_dir || "留空 = 默认数据目录";
+  $("#projectStorageMigrate").checked = true;
+  $("#projectStoragePaths").innerHTML = storagePathRows(storage);
+  $("#projectStorageError").hidden = true;
+  $("#projectStorageError").textContent = "";
+  const options = project.pcb_options || {};
+  $("#projectAllowSixLayers").checked = !!options.allow_six_layers;
+  $("#projectAllowBlindVias").checked = !!options.allow_blind_buried_vias;
+  $("#projectAllowStampHoles").checked = !!options.allow_stamp_holes_panelization;
+  $("#projectAllowTestPoints").checked = options.allow_test_points !== false;
+  $("#projectSettingsError").hidden = true;
+  $("#projectSettingsError").textContent = "";
+  const save = $("#saveProjectSettingsBtn");
+  if (save) {
+    save.disabled = !!project.running;
+    save.title = project.running ? "项目生成中，结束后才能修改存储目录与设计规则" : "保存存储目录与设计规则";
+  }
+  $("#projectSettingsModal").hidden = false;
+}
+
+function showProjectSettingsError(message) {
+  const error = $("#projectStorageError") || $("#projectSettingsError");
+  if (!error) return;
+  error.hidden = false;
+  error.textContent = message;
+}
+
+async function saveProjectSettings() {
+  if (!state.project) return;
+  const projectId = String(state.project.id);
+  const button = $("#saveProjectSettingsBtn");
+  button.disabled = true;
+  const current = state.project.project_storage || {};
+  const nextDir = $("#projectStoragePath").value.trim();
+  const currentDir = current.custom ? String(current.dir || "") : "";
+  const migrate = $("#projectStorageMigrate").checked;
+  try {
+    if (nextDir !== currentDir) {
+      try {
+        const res = await api(`/api/projects/${encodeURIComponent(projectId)}/storage`, {
+          method: "POST",
+          body: JSON.stringify({ dir: nextDir || null, migrate }),
+        });
+        state.project = res.project || state.project;
+        if ((res.warnings || []).length) {
+          toast("存储目录已更新", "warning", {
+            source: "storage",
+            summary: `存储目录已更新：${res.new_dir || nextDir || "默认目录"}`,
+            detail: res.warnings.join("\n"),
+            ttl: 6000,
+          });
+        }
+      } catch (err) {
+        const code = err.data?.code ? `[${err.data.code}] ` : "";
+        showProjectSettingsError(`${code}${err.message}`);
+        return;
+      }
+    }
+    const options = {
+      allow_six_layers: $("#projectAllowSixLayers").checked,
+      allow_blind_buried_vias: $("#projectAllowBlindVias").checked,
+      allow_stamp_holes_panelization: $("#projectAllowStampHoles").checked,
+      allow_test_points: $("#projectAllowTestPoints").checked,
+    };
+    const res = await api(`/api/projects/${encodeURIComponent(projectId)}/pcb-options`, {
+      method: "POST",
+      body: JSON.stringify(options),
+    });
+    state.project = res.project || state.project;
+    await refreshProjects();
+    renderAll();
+    $("#projectSettingsModal").hidden = true;
+    toast("项目设置已保存", "ok", {
+      source: "project-settings",
+      ttl: 3200,
+      summary: "项目设置已保存",
+      detail: [
+        `存储目录：${state.project?.project_storage?.dir || current.dir || "默认"}`,
+        `6 层：${options.allow_six_layers ? "允许" : "不允许"} · 盲埋孔：${options.allow_blind_buried_vias ? "允许" : "不允许"} · 测试点：${options.allow_test_points ? "绘制" : "不绘制"}`,
+      ].join("\n"),
+    });
+  } catch (err) {
+    showProjectSettingsError(err.message || "保存失败");
+    toast(`项目设置保存失败：${err.message}`, "danger", { summary: `项目设置保存失败：${err.message}` });
+  } finally {
+    button.disabled = false;
+    button.title = "保存存储目录与设计规则";
+  }
 }
 
 /* --- small modal helpers --------------------------------------------------- */
@@ -2276,6 +2541,7 @@ function closeModal(id) {
   if (id === "promptModal") state.prompt = null;
   if (id === "confirmModal") state.confirm = null;
   if (id === "moveModal") state.moveProjectId = null;
+  if (id === "projectSettingsModal") $("#projectSettingsError").hidden = true;
   renderMcuActions();
 }
 
@@ -2373,6 +2639,11 @@ function promptDeleteProject(id) {
 function handleProjectMenuAction(action) {
   const id = state.contextProjectId;
   if (!id) return;
+  if (action === "settings") {
+    closeProjectContextMenu();
+    openProjectSettings(id);
+    return;
+  }
   if (action === "rename") promptRenameProject(id);
   else if (action === "move") openMoveModal(id);
   else if (action === "delete") promptDeleteProject(id);
@@ -2382,9 +2653,13 @@ async function createProject() {
   const name = $("#newName").value.trim() || "未命名开发板";
   const mode = $("#newMode").value;
   const description = $("#newDescription").value.trim();
+  const storageDir = $("#newStorageDir").value.trim();
   if (!description) { toast("先写一句需求，或点一个示例", "warning"); return; }
   try {
-    const project = await api("/api/projects", { method: "POST", body: JSON.stringify({ name, mode, description }) });
+    const project = await api("/api/projects", {
+      method: "POST",
+      body: JSON.stringify({ name, mode, description, storage_dir: storageDir || null }),
+    });
     $("#projectModal").hidden = true;
     await refreshProjects();
     if (!projectById(project.id)) {
@@ -2392,7 +2667,20 @@ async function createProject() {
     }
     closeBlockingPanels();
     await selectProject(project.id);
-    toast("项目已创建，开始生成到原理图", "ok");
+    const link = project.storage_link || {};
+    if (project.storage_eda_error || (link && link.ok === false)) {
+      toast("项目已创建，但 EDA 目录链接失败", "warning", {
+        summary: "项目已创建，但 EDA 工作区链接失败",
+        detail: [
+          `项目存储目录：${project.project_storage?.dir || "—"}`,
+          `EDA 链接错误：${project.storage_eda_error || link.error || "unknown"}`,
+          "EDA 工程文件会继续写在默认目录；可在项目设置中查看实际路径。",
+        ].join("\n"),
+        ttl: 8000,
+      });
+    } else {
+      toast("项目已创建，开始生成到原理图", "ok");
+    }
     await runProject();
   } catch (err) {
     toast(`创建失败：${err.message}`, "danger");
@@ -3292,9 +3580,21 @@ function storageLabel(settings) {
 function updateSettingsCurrent() {
   const provider = $("#providerSelect").value || "demo";
   const model = $("#modelName").value.trim() || "（未填写）";
-  const effort = effortLabel($("#reasoningSelect").value);
   const hasKey = !!state.settings?.has_key || !!$("#apiKey").value.trim();
-  $("#settingsCurrent").innerHTML = `当前草稿：<b>${esc(provider)}</b> / <b>${esc(model)}</b> · 思考深度 <b>${esc(effort)}</b>${hasKey ? "" : " · 未配置 Key"}`;
+  $("#settingsCurrent").innerHTML = `<b>${esc(provider)}</b> / <b>${esc(model)}</b>${hasKey ? "" : " · 未配置 Key"}`;
+}
+
+function fillDesignSwitches(design = {}) {
+  const values = {
+    designSixLayers: !!design.allow_six_layers,
+    designBlindVias: !!design.allow_blind_buried_vias,
+    designStampHoles: !!design.allow_stamp_holes_panelization,
+    designTestPoints: design.allow_test_points !== false,
+  };
+  Object.entries(values).forEach(([id, value]) => {
+    const input = $("#" + id);
+    if (input) input.checked = value;
+  });
 }
 
 function openSettings() {
@@ -3302,16 +3602,16 @@ function openSettings() {
   $("#providerSelect").value = s.provider || "demo";
   $("#baseUrl").value = s.base_url || "https://api.deepseek.com";
   $("#modelName").value = s.model || "deepseek-chat";
-  $("#reasoningSelect").value = String(s.reasoning_effort || "max").toLowerCase();
   $("#apiKey").value = "";
   $("#apiKey").placeholder = s.has_key ? "已配置；留空表示不修改" : "输入你的模型 API Key";
   $("#modelOptions").innerHTML = "";
   $("#modelListStatus").className = "hint model-list-status";
-  $("#modelListStatus").textContent = "可手填 Model；点“读取模型列表”尝试从 provider 的 /models 读取。";
+  $("#modelListStatus").textContent = "可手填 Model，或点“读取列表”。";
+  fillDesignSwitches(s.design || {});
   updateSettingsCurrent();
-  const persistence = s.persisted ? "已持久化，重启/升级不清除" : "尚未持久化";
+  const persistence = s.persisted ? "已持久化" : "尚未持久化";
   const error = s.credential_error ? `；解密失败：${s.credential_error}` : "";
-  $("#storageHint").textContent = `Key 存储：${storageLabel(s)}；${persistence}${error}。不写入项目或 Git，也不写入日志。`;
+  $("#storageHint").textContent = `Key：${storageLabel(s)} · ${persistence}${error}。不写入项目或日志。`;
   $("#settingsModal").hidden = false;
 }
 
@@ -3368,25 +3668,33 @@ async function saveSettings(clear = false) {
     provider: $("#providerSelect").value,
     base_url: $("#baseUrl").value.trim(),
     model: $("#modelName").value.trim(),
-    reasoning_effort: $("#reasoningSelect").value,
     api_key: $("#apiKey").value.trim(),
     clear_key: clear,
   };
+  const design = {
+    allow_six_layers: $("#designSixLayers").checked,
+    allow_blind_buried_vias: $("#designBlindVias").checked,
+    allow_stamp_holes_panelization: $("#designStampHoles").checked,
+    allow_test_points: $("#designTestPoints").checked,
+  };
   try {
-    state.settings = await api("/api/settings", { method: "POST", body: JSON.stringify(body) });
+    const providerView = await api("/api/settings", { method: "POST", body: JSON.stringify(body) });
+    const designView = await api("/api/settings/design", { method: "POST", body: JSON.stringify(design) });
+    state.settings = designView || providerView;
     state.health = await api("/api/health");
     if (state.project) {
       state.project = await api(`/api/projects/${encodeURIComponent(state.project.id)}`);
     }
     $("#settingsModal").hidden = true;
     renderAll();
-    const effort = effortLabel(state.settings?.reasoning_effort);
-    toast(clear ? "Key 已清空" : "模型设置已加密保存", "ok", {
-      summary: clear ? "Key 已清空" : `模型设置已保存：${state.settings?.model || "—"} · 思考 ${effort}`,
+    toast(clear ? "Key 已清空" : "设置已保存", "ok", {
+      source: "settings",
+      ttl: 3200,
+      summary: clear ? "Key 已清空" : `设置已保存：${state.settings?.model || "—"}`,
       detail: [
         `Provider：${state.settings?.provider || "—"}`,
         `Model：${state.settings?.model || "—"}`,
-        `思考深度：${effort}`,
+        `6 层及以上：${design.allow_six_layers ? "允许" : "不允许"} · 盲埋孔：${design.allow_blind_buried_vias ? "允许" : "不允许"} · 邮票孔/拼板：${design.allow_stamp_holes_panelization ? "允许" : "不允许"} · 测试点：${design.allow_test_points ? "绘制" : "不绘制"}`,
         clear ? "API Key 已清空。" : "API Key 未写入项目或日志。",
       ].join("\n"),
     });
@@ -3394,7 +3702,7 @@ async function saveSettings(clear = false) {
     const detail = err.data && typeof err.data === "object"
       ? JSON.stringify(err.data, null, 2)
       : String(err.message || err);
-    toast(`保存失败：${err.message}`, "danger", { summary: `模型设置保存失败：${err.message}`, detail });
+    toast(`保存失败：${err.message}`, "danger", { summary: `设置保存失败：${err.message}`, detail });
   }
 }
 
@@ -3484,13 +3792,17 @@ function bindProjectBoardDnD() {
 }
 
 function bind() {
-  $("#newProjectBtn").addEventListener("click", () => {
+  const openNewProject = () => {
     $("#newName").value = "";
     $("#newDescription").value = "";
     $("#newMode").value = "beginner";
+    $("#newStorageDir").value = "";
     $("#projectModal").hidden = false;
-  });
+  };
+  $("#newProjectBtn").addEventListener("click", openNewProject);
   $("#settingsBtn").addEventListener("click", openSettings);
+  $("#projectSettingsBtn").addEventListener("click", () => openProjectSettings(null));
+  $("#saveProjectSettingsBtn").addEventListener("click", saveProjectSettings);
   $("#edaChip").addEventListener("click", probeEda);
   $("#railToggle").addEventListener("click", toggleRail);
   $("#noticeClear").addEventListener("click", dismissAllNotices);
@@ -3528,7 +3840,9 @@ function bind() {
     renderMcuActions();
   });
   $("#loadModelsBtn").addEventListener("click", loadModels);
-  $("#reasoningSelect").addEventListener("change", updateSettingsCurrent);
+  $$("#reasoningSwitch button").forEach((el) => {
+    el.addEventListener("click", () => setReasoningEffort(el.dataset.effort));
+  });
   $("#permissionBtn").addEventListener("click", (e) => {
     e.stopPropagation();
     const pop = $("#permissionPopover");
@@ -3563,6 +3877,7 @@ function bind() {
     $("#newName").value = "";
     $("#newDescription").value = "";
     $("#newMode").value = "beginner";
+    $("#newStorageDir").value = "";
     $("#projectModal").hidden = false;
   });
   $("#projectBoardRefresh").addEventListener("click", async () => {
@@ -3656,6 +3971,11 @@ async function init() {
     ]);
     state.health = health;
     state.settings = settings;
+    if (!state.settings?.design) {
+      try {
+        state.settings = await api("/api/settings");
+      } catch { /* design defaults are rendered as off */ }
+    }
     const normalized = normalizeProjectList(projectsData);
     state.projects = normalized.projects;
     if (normalized.folders) {
@@ -3665,6 +3985,7 @@ async function init() {
     }
     if (edaStatus) state.edaStatus = edaStatus;
     renderTop();
+    renderRuntime();
     renderNotice();
     await loadFolders({ quiet: true });
     renderProjectBoard();
@@ -3688,6 +4009,9 @@ async function init() {
   window.addEventListener("beforeunload", () => {
     try { state.stream?.controller?.abort(); } catch { /* noop */ }
   });
+  // Stable readiness marker for browser tests / scripts: set only after the
+  // initial health/settings/project load and auto-selection have finished.
+  document.documentElement.dataset.appReady = "1";
 }
 
 init();

@@ -1196,6 +1196,30 @@ def build(
     """
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", project_id or ""):
         return {"ok": False, "error": "invalid project id"}
+    # Test points are a project-level option.  When disabled, do not emit TP
+    # symbols/BOM lines/net pins in the schematic; the PCB side receives the
+    # same spec.pcb_options flag.
+    pcb_options = spec.get("pcb_options") if isinstance(spec.get("pcb_options"), dict) else {}
+    if pcb_options.get("allow_test_points") is False:
+        spec = copy.deepcopy(spec)
+        design = spec.setdefault("design", {})
+        comps = [c for c in (design.get("components") or [])
+                 if not (str(c.get("ref") or "").upper().startswith("TP")
+                         or "test point" in str(c.get("category") or "").lower()
+                         or "testpoint" in str(c.get("category") or "").lower())]
+        design["components"] = comps
+        kept_refs = {str(c.get("ref") or "") for c in comps}
+        clean_nets = []
+        for net in (design.get("nets") or []):
+            pins = []
+            for token in (net.get("pins") or []):
+                ref = str(token).split(".", 1)[0]
+                if ref not in kept_refs and ref.upper().startswith("TP"):
+                    continue
+                pins.append(token)
+            if pins:
+                clean_nets.append({**net, "pins": pins})
+        design["nets"] = clean_nets
 
     spec = copy.deepcopy(spec)
     preflight = preflight_netlist(spec)

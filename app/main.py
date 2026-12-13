@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
-import shutil
 import subprocess
 import threading
 import time
@@ -18,25 +18,80 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import agent, board_outline, custom_part, eda, eda_library, eda_pcb, eda_schematic, pcb_feasibility, pcb_quality, prompts, providers, runtime, streaming, tools_web
+from . import settings_store, store
 from .demo import STAGES, build_artifacts, now_iso
 from .store import (
+    StoragePathError,
     create_folder,
     delete_project,
     get_project,
     list_folders,
     list_projects,
     move_project,
-    new_project,
+    new_project_with_link,
     rename_project,
     reset_for_run,
     save_project,
     seed_demo,
+    set_project_storage,
+    storage_view,
 )
 
 BASE = Path(__file__).resolve().parent
 STATIC = BASE / "static"
-DATA_ROOT = BASE.parent / "data"
-EDA_DESIGN_ROOT = DATA_ROOT / "eda_designs"
+
+
+# --- project design rules ----------------------------------------------------
+# Global defaults live in user settings; every project gets a snapshot at
+# creation so changing the global default never silently rewrites an existing
+# board.  The UI lets the user override the snapshot per project.
+DEFAULT_PCB_OPTIONS: dict[str, bool] = {
+    "allow_six_layers": False,
+    "allow_blind_buried_vias": False,
+    "allow_stamp_holes_panelization": False,
+    "allow_test_points": True,
+}
+
+
+def _global_design() -> dict[str, Any]:
+    return settings_store.load_design_settings()
+
+
+def _default_pcb_options() -> dict[str, bool]:
+    design = _global_design()
+    return {key: bool(design.get(key, DEFAULT_PCB_OPTIONS[key])) for key in DEFAULT_PCB_OPTIONS}
+
+
+def _pcb_options(project: dict[str, Any]) -> dict[str, bool]:
+    options = dict(DEFAULT_PCB_OPTIONS)
+    stored = project.get("pcb_options") if isinstance(project.get("pcb_options"), dict) else {}
+    for key in DEFAULT_PCB_OPTIONS:
+        if key in stored:
+            options[key] = bool(stored[key])
+    spec = project.get("spec") if isinstance(project.get("spec"), dict) else {}
+    spec_options = spec.get("pcb_options") if isinstance(spec.get("pcb_options"), dict) else {}
+    for key in DEFAULT_PCB_OPTIONS:
+        if key in spec_options and key not in stored:
+            options[key] = bool(spec_options[key])
+    return options
+
+
+def _design_capabilities() -> dict[str, str]:
+    return dict(settings_store.DESIGN_CAPABILITIES)
+
+
+def _storage_error_response(exc: StoragePathError) -> JSONResponse:
+    return JSONResponse(
+        status_code=422,
+        content={
+            "ok": False,
+            "error": "INVALID_STORAGE_DIR",
+            "code": exc.code,
+            "message": exc.message,
+            "path": exc.path,
+        },
+    )
+
 
 # Stage gates: an artifact id missing from this list blocks "approve / 进入下一步"
 # and blocks a run that would advance past the stage. The ids match what
@@ -285,12 +340,6 @@ def _project_task_running(project_id: str) -> bool:
     return bool(task and not task.done())
 
 
-class ProjectIn(BaseModel):
-    name: str = Field(default="未命名开发板", max_length=80)
-    mode: str = Field(default="beginner", pattern="^(beginner|pro)$")
-    description: str = Field(default="", max_length=4000)
-
-
 class MessageIn(BaseModel):
     text: str = Field(min_length=1, max_length=4000)
 
@@ -332,6 +381,46 @@ class SettingsIn(BaseModel):
     thinking: bool | None = None
     api_key: str = ""
     clear_key: bool = False
+
+
+class DesignSettingsIn(BaseModel):
+    """Global default design rules; new projects snapshot these values."""
+
+    allow_six_layers: bool | None = None
+    allow_blind_buried_vias: bool | None = None
+    allow_stamp_holes_panelization: bool | None = None
+    allow_test_points: bool | None = None
+
+
+class PcbOptionsIn(BaseModel):
+    """Per-project overrides of the design rules."""
+
+    allow_six_layers: bool | None = None
+    allow_blind_buried_vias: bool | None = None
+    allow_stamp_holes_panelization: bool | None = None
+    allow_test_points: bool | None = None
+
+
+class ReasoningIn(BaseModel):
+    reasoning_effort: str = Field(min_length=1, max_length=20)
+
+
+class StorageIn(BaseModel):
+    """Change a project's physical storage directory.
+
+    ``migrate=True`` moves existing JSON/uploads/EDA/exports; ``migrate=False``
+    is the explicit "new files only" mode reported by the API/UI.
+    """
+
+    dir: str | None = Field(default=None, max_length=240)
+    migrate: bool = True
+
+
+class ProjectIn(BaseModel):
+    name: str = Field(default="未命名开发板", max_length=80)
+    mode: str = Field(default="beginner", pattern="^(beginner|pro)$")
+    description: str = Field(default="", max_length=4000)
+    storage_dir: str | None = Field(default=None, max_length=240)
 
 
 class McuChoiceIn(BaseModel):
@@ -402,6 +491,11 @@ def _with_runtime(project: dict[str, Any]) -> dict[str, Any]:
         "selection_review": spec.get("selection_review") or [],
         "demo_mode": bool(live_cfg.get("provider") == "demo" or not live_cfg.get("has_key")),
         "provider_label": providers.current_label(),
+        # Per-project physical storage + design rules.  The UI shows these
+        # instead of guessing where project/upload/EDA/export files live.
+        "project_storage": storage_view(project),
+        "pcb_options": _pcb_options(project),
+        "design_capabilities": _design_capabilities(),
     }
 
 
@@ -654,14 +748,70 @@ async def eda_probe() -> dict[str, Any]:
     return eda.probe()
 
 
+def _settings_view() -> dict[str, Any]:
+    """Provider config + design rules + project storage defaults.
+
+    ``storage`` keeps its historical meaning (where the API key is stored);
+    project directories are exposed as ``project_storage``.
+    """
+    config = providers.public_config()
+    design = _global_design()
+    return {
+        **config,
+        "design": design,
+        "design_capabilities": _design_capabilities(),
+        "project_storage": {
+            "default_dir": str(store.PROJECTS_DIR),
+            "data_dir": str(store.DATA_DIR),
+            "env_override": bool(os.environ.get("BOARDBLOCKS_DATA_DIR")),
+        },
+    }
+
+
 @app.get("/api/settings")
 async def get_settings() -> dict[str, Any]:
-    return providers.public_config()
+    return _settings_view()
 
 
 @app.post("/api/settings")
 async def set_settings(data: SettingsIn) -> dict[str, Any]:
-    return providers.update_config(data.model_dump())
+    providers.update_config(data.model_dump())
+    return _settings_view()
+
+
+@app.post("/api/settings/design")
+async def set_design_settings(data: DesignSettingsIn) -> dict[str, Any]:
+    payload = data.model_dump(exclude_none=True)
+    try:
+        result = settings_store.save_design_settings(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not result.get("saved"):
+        raise HTTPException(status_code=500, detail=f"设计规则保存失败：{result.get('error') or 'unknown'}")
+    return {"ok": True, **_settings_view()}
+
+
+@app.post("/api/settings/reasoning")
+async def set_reasoning(data: ReasoningIn) -> dict[str, Any]:
+    """Thinking-depth switch used by the composer status bar.
+
+    Only the effort is written; provider/base_url/model/key are untouched so a
+    one-click Max/High/Low/Off switch can never reset the model configuration.
+    """
+    from .settings_store import REASONING_EFFORTS
+
+    raw = data.reasoning_effort.strip().lower()
+    aliases = {
+        "maximum", "max", "high", "medium", "med",
+        "low", "minimal", "off", "none", "disabled", "0",
+    }
+    if raw not in aliases:
+        raise HTTPException(status_code=422, detail="reasoning_effort 不合法")
+    effort = providers.normalize_effort(raw)
+    if effort not in REASONING_EFFORTS:
+        raise HTTPException(status_code=422, detail="reasoning_effort 不合法")
+    config = providers.update_config({"reasoning_effort": effort})
+    return {"ok": True, "reasoning_effort": effort, "effort_label": providers.effort_label(effort), **config}
 
 
 @app.get("/api/models")
@@ -683,12 +833,103 @@ async def projects() -> list[dict[str, Any]]:
 
 @app.post("/api/projects")
 async def create_project(data: ProjectIn) -> dict[str, Any]:
-    project = new_project(data.name, data.mode, data.description)
+    try:
+        project, link = new_project_with_link(
+            data.name,
+            data.mode,
+            data.description,
+            data.storage_dir,
+        )
+    except StoragePathError as exc:
+        return _storage_error_response(exc)
     # A project created while a real provider is configured must not be
     # presented as demo/local before the first run.
     project["demo"] = providers.is_demo()
+    project["pcb_options"] = _default_pcb_options()
+    if isinstance(project.get("spec"), dict):
+        project["spec"]["pcb_options"] = dict(project["pcb_options"])
     save_project(project)
-    return _with_runtime(project)
+    return {
+        **_with_runtime(project),
+        "storage_link": link,
+    }
+
+
+@app.get("/api/projects/{project_id}/storage")
+async def get_project_storage(project_id: str) -> dict[str, Any]:
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    return {
+        "ok": True,
+        "storage": storage_view(project),
+        "project": _with_runtime(project),
+    }
+
+
+@app.post("/api/projects/{project_id}/storage")
+async def change_project_storage(project_id: str, data: StorageIn) -> Any:
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    if project.get("running") or _project_task_running(project_id):
+        raise HTTPException(status_code=409, detail="项目正在生成中，请等本轮结束后再修改存储目录。")
+    try:
+        report = set_project_storage(project_id, data.dir, migrate=bool(data.migrate))
+    except StoragePathError as exc:
+        return _storage_error_response(exc)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="project not found") from None
+    live = get_project(project_id) or project
+    return {
+        "ok": bool(report.get("ok")),
+        "changed": bool(report.get("changed")),
+        "mode": report.get("mode", "migrate"),
+        "old_dir": report.get("old_dir", ""),
+        "new_dir": report.get("new_dir", ""),
+        "moved": report.get("moved", []),
+        "kept": report.get("kept", []),
+        "warnings": report.get("warnings", []),
+        "storage": storage_view(live),
+        "project": _with_runtime(live),
+    }
+
+
+@app.get("/api/projects/{project_id}/pcb-options")
+async def get_project_pcb_options(project_id: str) -> dict[str, Any]:
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    return {
+        "ok": True,
+        "pcb_options": _pcb_options(project),
+        "capabilities": _design_capabilities(),
+        "defaults": _default_pcb_options(),
+    }
+
+
+@app.post("/api/projects/{project_id}/pcb-options")
+async def set_project_pcb_options(project_id: str, data: PcbOptionsIn) -> dict[str, Any]:
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    if project.get("running") or _project_task_running(project_id):
+        raise HTTPException(status_code=409, detail="项目正在生成中，请等本轮结束后再修改设计规则。")
+    options = _pcb_options(project)
+    for key in DEFAULT_PCB_OPTIONS:
+        value = getattr(data, key)
+        if value is not None:
+            options[key] = bool(value)
+    project["pcb_options"] = options
+    if isinstance(project.get("spec"), dict):
+        project["spec"]["pcb_options"] = dict(options)
+    save_project(project)
+    return {
+        "ok": True,
+        "pcb_options": options,
+        "capabilities": _design_capabilities(),
+        "project": _with_runtime(project),
+    }
 
 
 @app.get("/api/folders")
@@ -737,18 +978,18 @@ async def remove_project(project_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="project not found")
     if project.get("running") or _project_task_running(project_id):
         raise HTTPException(status_code=409, detail="项目正在生成中，请结束或重置后再删除。")
-    removed: list[str] = []
-    design_dir = _design_dir(project_id)
-    if design_dir is not None and design_dir.is_dir():
-        try:
-            shutil.rmtree(design_dir)
-            removed.append(str(design_dir))
-        except OSError:
-            pass
+    storage = storage_view(project)
+    removed = await asyncio.to_thread(store.remove_project_files, project_id)
     if not delete_project(project_id):
         raise HTTPException(status_code=404, detail="project not found")
     streaming.broker.reset(project_id)
-    return {"ok": True, "deleted": project_id, "files_removed": removed}
+    return {
+        "ok": True,
+        "deleted": project_id,
+        "files_removed": removed,
+        "storage_dir_kept": storage.get("dir", ""),
+        "note": "只删除本项目文件；用户目录本身及无关文件保留。",
+    }
 
 
 @app.get("/api/projects/{project_id}")
@@ -1120,7 +1361,9 @@ async def _regenerate_eda(project_id: str, choice: dict[str, Any], previous_stat
     try:
         if not live:
             return
-        result = await asyncio.to_thread(eda_schematic.build, project_id, live["spec"], choice)
+        spec = dict(live.get("spec") or {})
+        spec["pcb_options"] = _pcb_options(live)
+        result = await asyncio.to_thread(eda_schematic.build, project_id, spec, choice)
         live = get_project(project_id) or live
         artifacts = live.get("artifacts")
         if not isinstance(artifacts, dict):
@@ -1190,6 +1433,12 @@ async def _build_pcb_task(project_id: str) -> None:
     streaming.publish_status(project_id, stage="pcb", stage_title="PCB", status="running", detail="正在创建 PCB、导入网表、自动布局/布线、铺铜和 DRC", running=True)
     try:
         spec = dict(live.get("spec") or {})
+        # The router/layer generator consumes these explicit constraints; the
+        # default-off rules are enforced before the build starts (preflight in
+        # POST /pcb/build) so this is not a silent fallback.  ``allow_test_points``
+        # tells the schematic/BOM/PCB generators whether to create Scheme-B test
+        # points (TP symbol/refdes, BOM TP row, 1mm top SMD pad, no drill).
+        spec["pcb_options"] = _pcb_options(live)
         outline = board_outline.normalize_outline(live.get("board_outline"))
         if outline and outline.get("confirmed") and outline.get("geometry"):
             board = dict(spec.get("board") or {})
@@ -1249,16 +1498,52 @@ async def _build_pcb_task(project_id: str) -> None:
             save_project(live)
 
 
+def _cap_feasibility(report: dict[str, Any], options: dict[str, bool]) -> dict[str, Any]:
+    """Clamp the recommendation to the project's allowed layer count.
+
+    The engine may recommend 6 layers; when the project has not allowed
+    6+ layers the report is explicitly capped (not silently ignored) so the UI
+    can show the reason and the project-settings link.
+    """
+    if not report or options.get("allow_six_layers"):
+        report["capped"] = False
+        return report
+    recommended = report.get("recommended")
+    if not isinstance(recommended, dict):
+        return report
+    layers = int(recommended.get("layers") or 2)
+    if layers > 4:
+        recommended["layers"] = 4
+        recommended["stackup"] = ["L1 信号/器件", "L2 完整 GND", "L3 电源", "L4 信号/器件"]
+        report.setdefault("warnings", []).append(
+            "当前项目未允许 6 层及以上 PCB，建议已限制为 4 层；如确需 6 层，请在项目设置中开启。"
+        )
+        report["capped"] = True
+        report["capped_from_layers"] = layers
+    else:
+        report["capped"] = False
+    return report
+
+
 @app.get("/api/projects/{project_id}/pcb/feasibility")
 async def get_pcb_feasibility(project_id: str) -> dict[str, Any]:
     project = get_project(project_id)
     if not project:
         raise HTTPException(status_code=404, detail="project not found")
-    report = pcb_feasibility.evaluate(project.get("spec") or {}, project.get("board_outline"))
+    options = _pcb_options(project)
+    report = _cap_feasibility(
+        pcb_feasibility.evaluate(project.get("spec") or {}, project.get("board_outline")),
+        options,
+    )
     project["pcb_feasibility"] = report
     _set_feasibility_artifact(project, report)
     save_project(project)
-    return {"ok": True, "feasibility": report, "project": _with_runtime(project)}
+    return {
+        "ok": True,
+        "feasibility": report,
+        "pcb_options": options,
+        "project": _with_runtime(project),
+    }
 
 
 @app.post("/api/projects/{project_id}/pcb/feasibility/apply")
@@ -1266,7 +1551,9 @@ async def apply_pcb_feasibility(project_id: str, data: dict[str, Any]) -> dict[s
     project = get_project(project_id)
     if not project:
         raise HTTPException(status_code=404, detail="project not found")
+    options = _pcb_options(project)
     rec = project.get("pcb_feasibility") or pcb_feasibility.evaluate(project.get("spec") or {}, project.get("board_outline"))
+    rec = _cap_feasibility(rec, options)
     r = rec.get("recommended") or {}
     try:
         width = float((data or {}).get("width") or r.get("width"))
@@ -1274,8 +1561,21 @@ async def apply_pcb_feasibility(project_id: str, data: dict[str, Any]) -> dict[s
         layers = int((data or {}).get("layers") or r.get("layers") or 2)
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=422, detail="width/height/layers 不合法") from exc
-    if not (20 <= width <= 500 and 20 <= height <= 500 and layers in {2, 4, 6}):
-        raise HTTPException(status_code=422, detail="板框尺寸或层数超出支持范围")
+    if layers not in {2, 4, 6}:
+        raise HTTPException(status_code=422, detail="仅支持 2/4/6 层")
+    if layers > 4 and not options.get("allow_six_layers"):
+        return JSONResponse(
+            status_code=409,
+            content={
+                "ok": False,
+                "error": "SIX_LAYERS_NOT_ALLOWED",
+                "message": "当前项目未允许 6 层及以上 PCB。请先在项目设置中开启，再采用 6 层建议。",
+                "code": "SIX_LAYERS_NOT_ALLOWED",
+                "pcb_options": options,
+            },
+        )
+    if not (20 <= width <= 500 and 20 <= height <= 500):
+        raise HTTPException(status_code=422, detail="板框尺寸超出支持范围（20–500mm）")
     old = board_outline.normalize_outline(project.get("board_outline"))
     holes = (old or {}).get("geometry", {}).get("holes") or []
     geom = {"shape": "rect", "width": width, "height": height, "corner_radius": 0,
@@ -1289,10 +1589,17 @@ async def apply_pcb_feasibility(project_id: str, data: dict[str, Any]) -> dict[s
         project["spec"].setdefault("board", {})["width"] = width
         project["spec"]["board"]["height"] = height
         project["spec"]["board"]["layers"] = layers
+        project["spec"]["pcb_options"] = dict(options)
     _set_outline_artifacts(project, outline)
     _set_feasibility_artifact(project, rec)
     save_project(project)
-    return {"ok": True, "board_outline": outline, "feasibility": rec, "project": _with_runtime(project)}
+    return {
+        "ok": True,
+        "board_outline": outline,
+        "feasibility": rec,
+        "pcb_options": options,
+        "project": _with_runtime(project),
+    }
 
 
 def _set_feasibility_artifact(project: dict[str, Any], report: dict[str, Any]) -> None:
@@ -1452,10 +1759,30 @@ async def build_pcb(project_id: str) -> dict[str, Any]:
     outline = board_outline.normalize_outline(project.get("board_outline"))
     if not outline or not outline.get("confirmed"):
         raise HTTPException(status_code=409, detail="请先在“板框设计”中解析并确认板框，再生成 PCB。")
+    options = _pcb_options(project)
+    spec = project.get("spec") if isinstance(project.get("spec"), dict) else {}
+    layers = int((spec.get("board") or {}).get("layers") or 2)
+    if layers > 4 and not options.get("allow_six_layers"):
+        return JSONResponse(
+            status_code=409,
+            content={
+                "ok": False,
+                "error": "SIX_LAYERS_NOT_ALLOWED",
+                "message": f"设计为 {layers} 层，但当前项目未允许 6 层及以上 PCB。请先在项目设置中开启（默认关闭），或把层数改为 2/4 层。",
+                "code": "SIX_LAYERS_NOT_ALLOWED",
+                "layers": layers,
+                "pcb_options": options,
+            },
+        )
     task = asyncio.create_task(_build_pcb_task(project_id))
     _TASKS.add(task)
     task.add_done_callback(_TASKS.discard)
-    return {"ok": True, "started": True}
+    return {
+        "ok": True,
+        "started": True,
+        "pcb_options": options,
+        "capabilities": _design_capabilities(),
+    }
 
 
 @app.get("/api/projects/{project_id}/pcb/png")
@@ -1512,7 +1839,8 @@ async def upload_datasheet(
     raw = await file.read()
     if not raw or len(raw) > 30 * 1024 * 1024:
         raise HTTPException(status_code=422, detail="PDF 为空或超过 30MB。")
-    upload_dir = DATA_ROOT / "projects" / project_id / "uploads"
+    paths = store.storage_paths(project)
+    upload_dir = Path(paths["uploads_dir"])
     upload_dir.mkdir(parents=True, exist_ok=True)
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", name)[:120] or "datasheet.pdf"
     pdf_path = upload_dir / safe_name
@@ -1703,9 +2031,7 @@ def _eda_safe(name: str) -> str:
 
 
 def _design_dir(project_id: str) -> Path | None:
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", project_id or ""):
-        return None
-    return EDA_DESIGN_ROOT / project_id
+    return store.eda_access_dir(project_id)
 
 
 def _eda_page_name(project: dict[str, Any], artifact_id: str) -> str:
@@ -2246,6 +2572,10 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
                 running=True,
             )
             try:
+                # Pass the resolved design rules (incl. allow_test_points) so the
+                # schematic/BOM generator never has to guess project settings.
+                live["spec"]["pcb_options"] = _pcb_options(live)
+                save_project(live)
                 eda_result = await asyncio.to_thread(
                     eda_schematic.build,
                     project_id,
