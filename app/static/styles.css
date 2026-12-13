@@ -647,6 +647,39 @@ html[data-rail-collapsed="1"] .stage-item:hover .stage-num { color: var(--teal);
   white-space: nowrap;
 }
 .mcu-fixed-actions .btn { padding: 5px 10px; font-size: 8px; white-space: nowrap; }
+.mcu-upload-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: end;
+  margin: 10px 0;
+  padding: 10px;
+  border: 1px dashed color-mix(in srgb, var(--teal) 40%, var(--line));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--teal) 4%, transparent);
+}
+.mcu-upload-label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 8px;
+}
+.mcu-upload-label input[type="file"] {
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-size: 9px;
+}
+.mcu-upload-status {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--muted-2);
+  font-family: var(--mono);
+  font-size: 8px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
 .mcu-form { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
 .mcu-form label { margin: 0; }
 .mcu-form label.wide { grid-column: 1 / -1; }
@@ -672,6 +705,58 @@ html[data-rail-collapsed="1"] .stage-item:hover .stage-num { color: var(--teal);
 }
 
 /* --- one-line subagent group, expandable to every text output ------------- */
+.tool-trace {
+  margin: 8px 0 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--surface-1) 72%, transparent);
+  overflow: hidden;
+}
+.tool-trace-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 9px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 8px;
+  text-align: left;
+  cursor: pointer;
+}
+.tool-trace-caret { color: var(--teal); width: 10px; }
+.tool-trace-label { color: var(--teal); letter-spacing: .08em; }
+.tool-trace-latest {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+}
+.tool-trace-meta { margin-left: auto; color: var(--muted-2); white-space: nowrap; }
+.tool-trace-body {
+  max-height: 190px;
+  overflow: auto;
+  border-top: 1px solid var(--line);
+  padding: 6px 9px;
+}
+.tool-trace-row {
+  display: grid;
+  grid-template-columns: 70px 100px minmax(0, 1fr);
+  gap: 7px;
+  padding: 4px 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
+  font-family: var(--mono);
+  font-size: 8px;
+  line-height: 1.45;
+}
+.tool-trace-row:last-child { border-bottom: 0; }
+.tool-trace-row .tt-agent { color: var(--teal); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-trace-row .tt-stage { color: var(--muted-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-trace-row .tt-detail { color: var(--text-2); word-break: break-word; }
+
 .agent-strip {
   flex: none;
   background: var(--surface-agent);

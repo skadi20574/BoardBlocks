@@ -12,12 +12,12 @@ from pathlib import Path
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import agent, eda, eda_library, eda_schematic, prompts, providers, runtime, streaming, tools_web
+from . import agent, custom_part, eda, eda_library, eda_schematic, prompts, providers, runtime, streaming, tools_web
 from .demo import STAGES, build_artifacts, now_iso
 from .store import (
     create_folder,
@@ -342,6 +342,8 @@ class McuChoiceIn(BaseModel):
     package: str = Field(default="", max_length=80)
     pins: int | None = Field(default=None, ge=0, le=2000)
     source: str = Field(default="user_selection", max_length=40)
+    pin_map: dict[str, str] | None = None
+    custom_part: dict[str, Any] | None = None
     regenerate: bool = True
 
 
@@ -907,13 +909,9 @@ def _autonomy_ack(project: dict[str, Any]) -> tuple[str, str]:
     label = providers.current_label()
     if providers.is_demo():
         return _demo_notice() + " 已从设计描述进入流程，但阶段产物会明确标注 demo。", label
-    assumptions = (project.get("spec") or {}).get("assumptions") or []
-    return (
-        f"已自主进入执行（真实模型 {label}）。我会先规划主控/电源/IO/选型/netlist，"
-        "再运行 需求→主控→IO→电源→选型→原理图。"
-        "能合理默认的直接决定并记入 assumptions，只有硬阻塞或安全风险才回来问你。"
-        + (f" 已记录 {len(assumptions)} 条已有 assumption。" if assumptions else "")
-    ), label
+    # Do not add a canned "收到，我会先..." acknowledgement.  In real-provider
+    # mode the first visible content must be the model's own streaming answer.
+    return "", label
 
 
 async def _handle_message(project_id: str, text: str, *, stream_events: bool = False) -> dict[str, Any]:
@@ -962,11 +960,12 @@ async def _handle_message(project_id: str, text: str, *, stream_events: bool = F
         # run updates the plan and regenerates stages, it does not wipe messages,
         # folders, MCU confirmations or unrelated artifacts.
         reply, label = _autonomy_ack(project)
-        _append_message(
-            project,
-            {"role": "assistant", "content": reply, "provider": label, "agent": dict(AGENT_MAIN), "kind": "ack", "streaming": True},
-        )
-        save_project(project)
+        if reply:
+            _append_message(
+                project,
+                {"role": "assistant", "content": reply, "provider": label, "agent": dict(AGENT_MAIN), "kind": "ack", "streaming": True},
+            )
+            save_project(project)
         streaming.publish_status(
             project_id,
             stage="intake",
@@ -1102,6 +1101,11 @@ def _mcu_choice_payload(data: McuChoiceIn) -> dict[str, Any]:
     }
     if data.pins is not None:
         choice["pins"] = data.pins
+    if data.pin_map:
+        choice["pin_map"] = {str(k): str(v) for k, v in data.pin_map.items()}
+    if isinstance(data.custom_part, dict):
+        choice["custom_part"] = data.custom_part
+        choice["source"] = "user_upload"
     return choice
 
 
@@ -1173,6 +1177,86 @@ async def _regenerate_eda(project_id: str, choice: dict[str, Any], previous_stat
             live.pop("active_agent", None)
             live["status"] = "done" if previous_status == "running" else (previous_status or "draft")
             save_project(live)
+
+
+@app.post("/api/projects/{project_id}/eda/upload-datasheet")
+async def upload_datasheet(
+    project_id: str,
+    file: UploadFile = File(...),
+    mpn: str = Form(""),
+) -> dict[str, Any]:
+    """Upload an official datasheet PDF, parse pins/package and try to build a
+    custom EDA part.  This is the explicit fallback when no exact system-library
+    part exists; it never pretends a partial symbol is a usable device.
+    """
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    if project.get("running"):
+        raise HTTPException(status_code=409, detail="项目正在生成中，请等待本轮结束再上传 datasheet。")
+    name = str(file.filename or "datasheet.pdf")
+    if not name.lower().endswith(".pdf"):
+        raise HTTPException(status_code=422, detail="只接受官方 datasheet PDF 文件。")
+    raw = await file.read()
+    if not raw or len(raw) > 30 * 1024 * 1024:
+        raise HTTPException(status_code=422, detail="PDF 为空或超过 30MB。")
+    upload_dir = DATA_ROOT / "projects" / project_id / "uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", name)[:120] or "datasheet.pdf"
+    pdf_path = upload_dir / safe_name
+    pdf_path.write_bytes(raw)
+
+    parsed = await asyncio.to_thread(
+        custom_part.parse_datasheet_pdf, pdf_path, mpn or "", str(upload_dir / "parsed.json")
+    )
+    created = await asyncio.to_thread(custom_part.create_custom_part, parsed, project_id)
+    live = get_project(project_id) or project
+    artifacts = live.setdefault("artifacts", {}).setdefault("schematic", [])
+    artifacts[:] = [a for a in artifacts if str(a.get("id") or "") not in {"eda_datasheet_upload", "eda_custom_part"}]
+    artifacts.insert(
+        0,
+        _artifact(
+            "eda_datasheet_upload",
+            safe_name,
+            "json",
+            {"parsed": parsed, "created": created, "pdf": str(pdf_path)},
+            "用户上传的官方 datasheet 解析结果；低置信度不会创建器件。",
+            file=str(pdf_path),
+        ),
+    )
+    artifacts.insert(
+        1,
+        _artifact(
+            "eda_custom_part",
+            "eda_custom_part.json",
+            "json",
+            created,
+            "嘉立创 EDA 自定义器件/封装创建结果；只有 ok=true 且 verified 才能继续 build。",
+        ),
+    )
+    _append_message(
+        live,
+        {
+            "role": "assistant",
+            "content": (
+                f"已解析 datasheet：{parsed.get('mpn') or name}，封装 {((parsed.get('package') or {}).get('name') or '未识别')}，"
+                f"引脚 {len(parsed.get('pins') or [])} 个，置信度 {parsed.get('confidence')}。"
+                + (" 自定义器件已创建，可用于 EDA。" if created.get("ok") else
+                   f" 自定义器件未完成：{created.get('error')}；没有伪造可用器件。")
+            ),
+            "provider": "custom-part",
+            "agent": dict(TOOL_AGENTS.get("lceda-pro", {"id": "custom-part", "name": "自定义器件", "role": "tool"})),
+            "status": "done" if created.get("ok") else "error",
+        },
+        stage="schematic",
+    )
+    save_project(live)
+    return {
+        "ok": bool(created.get("ok")),
+        "parsed": parsed,
+        "created": created,
+        "project": _with_runtime(live),
+    }
 
 
 @app.post("/api/projects/{project_id}/eda/select-mcu")

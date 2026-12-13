@@ -177,10 +177,11 @@ def test_message_uses_real_provider_label_when_configured(api, monkeypatch) -> N
     body = response.json()
     assert body["started"] is True
     assert body["demo_mode"] is False
-    ack = next(m for m in store.get_project(project["id"])["messages"] if m.get("kind") == "ack")
-    assert ack["provider"] == "deepseek:deepseek-chat"
-    assert "真实模型" in ack["content"]
-    assert "Demo 模式" not in ack["content"]
+    # No canned "收到/我会先..." acknowledgement.  The first visible content
+    # must be the model's own streamed answer; in this mocked run there is no
+    # model reply, so there must be no synthetic ack message at all.
+    acks = [m for m in store.get_project(project["id"])["messages"] if m.get("kind") == "ack"]
+    assert acks == []
 
 
 def test_message_reuses_existing_project_artifacts(api, monkeypatch) -> None:

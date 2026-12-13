@@ -31,6 +31,8 @@ const state = {
   dismissed: new Set(loadDismissed()),
   agentView: null,
   agentGroupOpen: false,
+  toolTrace: [],
+  toolTraceOpen: false,
   mcuSelection: null,
   mcuBusy: false,
   mcuError: "",
@@ -860,6 +862,13 @@ function renderMcuModal() {
       ? `<p class="mcu-modal-note">这里不会自动上传文件。请先在嘉立创 EDA 中把符号加入用户库，然后填写精确 MPN/LCSC；生成器只会按你填写的型号尝试放置。</p>`
       : `<p class="mcu-modal-note">请求型号：<b>${esc(requested.mpn || "未命名")}</b>${requested.package ? ` · ${esc(requested.package)}` : ""}。只有精确命中系统库才会落位，否则 pending 会保留。</p>
          <div class="mcu-modal-candidates">${choices || `<p class="mcu-modal-note">后端未提供候选，请直接填写 MPN/LCSC。</p>`}</div>`}
+    ${isUpload ? `<div class="mcu-upload-row">
+      <label class="mcu-upload-label">官方 datasheet PDF
+        <input type="file" id="mcuPdf" accept="application/pdf,.pdf">
+      </label>
+      <button class="btn ghost" id="mcuUploadBtn" type="button">解析并创建 EDA 器件</button>
+      <p class="mcu-upload-status" id="mcuUploadStatus">上传后解析封装/引脚，并在嘉立创 EDA 个人库创建 symbol + footprint + device。</p>
+    </div>` : ""}
     <div class="mcu-form">
       <label>MPN<input id="mcuMpn" autocomplete="off" maxlength="120" value="${esc(selection.choice.mpn)}"></label>
       <label>LCSC<input id="mcuLcsc" autocomplete="off" maxlength="40" value="${esc(selection.choice.lcsc)}"></label>
@@ -883,6 +892,7 @@ function renderMcuModal() {
       renderMcuModal();
     });
   });
+  $("#mcuUploadBtn")?.addEventListener("click", uploadDatasheet);
   ["mcuMpn", "mcuLcsc", "mcuPackage", "mcuPins"].forEach((id) => {
     $("#" + id)?.addEventListener("input", () => {
       const map = { mcuMpn: "mpn", mcuLcsc: "lcsc", mcuPackage: "package", mcuPins: "pins" };
@@ -899,6 +909,73 @@ function renderMcuModal() {
   renderMcuActions();
 }
 
+async function uploadDatasheet() {
+  const input = $("#mcuPdf");
+  const status = $("#mcuUploadStatus");
+  const file = input?.files?.[0];
+  if (!file) {
+    if (status) status.textContent = "请选择一个官方 datasheet PDF。";
+    return;
+  }
+  if (!state.project || state.mcuBusy) return;
+  state.mcuBusy = true;
+  state.mcuError = "";
+  if (status) status.textContent = "正在上传、解析封装/引脚，并尝试在 EDA 创建 symbol + footprint…";
+  renderMcuCard();
+  renderMcuActions();
+  try {
+    const form = new FormData();
+    form.append("file", file);
+    form.append("mpn", String(state.mcuSelection?.choice?.mpn || ""));
+    const res = await fetch(`/api/projects/${encodeURIComponent(state.project.id)}/eda/upload-datasheet`, {
+      method: "POST",
+      body: form,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || data.message || `HTTP ${res.status}`);
+    const parsed = data.parsed || {};
+    const created = data.created || {};
+    const pins = parsed.pins || [];
+    const pinMap = parsed.pin_map || {};
+    if (status) {
+      status.textContent = created.ok
+        ? `已创建 EDA 器件：${created.device_name || parsed.mpn || "自定义器件"}；${pins.length} 个引脚，正在继续生成。`
+        : `datasheet 已解析（${pins.length} 引脚，置信度 ${parsed.confidence || "?"}），但 EDA 器件未创建：${created.error || "unknown"}。没有伪造可用器件。`;
+    }
+    if (created.ok) {
+      const packageName = (parsed.package && parsed.package.name) || "";
+      state.mcuSelection = {
+        mode: "upload",
+        choice: {
+          mpn: parsed.mpn || state.mcuSelection?.choice?.mpn || "",
+          lcsc: created.device_uuid || "",
+          package: packageName,
+          pins: pins.length || "",
+          source: "user_upload",
+          pin_map: pinMap,
+          custom_part: created,
+        },
+      };
+      state.project = data.project || state.project;
+      await submitMcuChoice(state.mcuSelection.choice, { label: parsed.mpn || "自定义器件" });
+    } else {
+      state.project = data.project || state.project;
+      state.mcuError = `${created.error || "CUSTOM_PART_FAILED"}\n${(created.detail || "")}\n${(created.warnings || []).join("\n")}`;
+      renderAll();
+      renderMcuModal();
+    }
+  } catch (err) {
+    state.mcuError = err.message || String(err);
+    if (status) status.textContent = `上传失败：${state.mcuError}`;
+    renderMcuCard();
+    renderMcuActions();
+  } finally {
+    state.mcuBusy = false;
+    renderMcuCard();
+    renderMcuActions();
+  }
+}
+
 async function submitMcuChoice(choice, { label = "" } = {}) {
   if (!state.project || state.mcuBusy) return;
   const payload = {
@@ -907,6 +984,8 @@ async function submitMcuChoice(choice, { label = "" } = {}) {
     package: String(choice.package || "").trim(),
     pins: choice.pins === "" || choice.pins == null ? null : Number(choice.pins),
     source: String(choice.source || "user_selection"),
+    pin_map: choice.pin_map || undefined,
+    custom_part: choice.custom_part || undefined,
     regenerate: true,
   };
   if (!payload.mpn && !payload.lcsc) {
@@ -1226,6 +1305,53 @@ function agentMessageHtml(agent, entry) {
     </div>`;
 }
 
+function recordToolTrace(data, view) {
+  if (!state.project || !data || typeof data !== "object") return;
+  const detail = String(data.detail || view?.detail || view?.text || "").trim();
+  if (!detail) return;
+  const agent = data.agent || {};
+  const row = {
+    agent: String(agent.name || agent.id || data.agent_id || "main"),
+    stage: String(data.stage_title || data.stage || data.phase || ""),
+    detail,
+    at: String(data.at || ""),
+  };
+  const last = state.toolTrace[state.toolTrace.length - 1];
+  if (last && last.agent === row.agent && last.detail === row.detail) return;
+  state.toolTrace.push(row);
+  if (state.toolTrace.length > 40) state.toolTrace.shift();
+  renderToolTrace();
+}
+
+function renderToolTrace() {
+  const el = $("#toolTrace");
+  if (!el) return;
+  const rows = state.toolTrace || [];
+  if (!rows.length) {
+    el.hidden = true;
+    return;
+  }
+  el.hidden = false;
+  el.classList.toggle("open", state.toolTraceOpen);
+  const latest = rows[rows.length - 1];
+  $("#toolTraceCaret").textContent = state.toolTraceOpen ? "▾" : "▸";
+  $("#toolTraceLatest").textContent = `${latest.agent} · ${latest.detail}`;
+  $("#toolTraceLatest").title = latest.detail;
+  $("#toolTraceMeta").textContent = `${rows.length} calls · ${state.toolTraceOpen ? "点击收起" : "点击展开"}`;
+  const body = $("#toolTraceRows");
+  body.hidden = !state.toolTraceOpen;
+  if (!state.toolTraceOpen) {
+    body.innerHTML = "";
+    return;
+  }
+  body.innerHTML = rows.map((row) => `
+    <div class="tool-trace-row">
+      <span class="tt-agent">${esc(row.agent)}</span>
+      <span class="tt-stage">${esc(row.stage || "—")}</span>
+      <span class="tt-detail">${esc(row.detail)}</span>
+    </div>`).join("");
+}
+
 function renderAgentStrip() {
   const strip = $("#agentStrip");
   const rowsEl = $("#agentRows");
@@ -1390,6 +1516,7 @@ function updateStreamDom({ scroll = true } = {}) {
 }
 
 function renderChat() {
+  renderToolTrace();
   renderAgentStrip();
   const log = $("#chatLog");
   const p = state.project;
@@ -1618,6 +1745,8 @@ async function selectProject(id, { clearNotices = true } = {}) {
     state.gateNotice = null;
     state.agentView = null;
     state.agentGroupOpen = false;
+    state.toolTrace = [];
+    state.toolTraceOpen = false;
     state.mcuBusy = false;
     state.mcuError = "";
     state.mcuSelection = null;
@@ -2601,6 +2730,7 @@ function handleStreamEvent(event, data) {
     stream.statusText = view.text;
     stream.statusPhase = view.phase;
     stream.statusDetail = view.detail || "";
+    recordToolTrace(data, view);
     updateStreamDom();
     return;
   }
@@ -3089,6 +3219,10 @@ function bind() {
   $("#agentGroupToggle").addEventListener("click", () => {
     state.agentGroupOpen = !state.agentGroupOpen;
     renderAgentStrip();
+  });
+  $("#toolTraceToggle").addEventListener("click", () => {
+    state.toolTraceOpen = !state.toolTraceOpen;
+    renderToolTrace();
   });
   $("#agentBack").addEventListener("click", () => {
     state.agentView = null;

@@ -149,6 +149,16 @@
 
           <div class="mcu-card" id="mcuCard" hidden></div>
 
+          <div class="tool-trace" id="toolTrace" hidden>
+            <button class="tool-trace-toggle" id="toolTraceToggle" type="button" aria-expanded="false">
+              <span class="tool-trace-caret" id="toolTraceCaret">▸</span>
+              <span class="tool-trace-label">TOOLS / 工具调用</span>
+              <span class="tool-trace-latest" id="toolTraceLatest">等待工具</span>
+              <span class="tool-trace-meta" id="toolTraceMeta"></span>
+            </button>
+            <div class="tool-trace-body" id="toolTraceRows" hidden></div>
+          </div>
+
           <div class="agent-strip collapsed" id="agentStrip" hidden>
             <button class="agent-group-toggle" id="agentGroupToggle" type="button" aria-expanded="false">
               <span class="agent-group-caret" id="agentGroupCaret">▸</span>

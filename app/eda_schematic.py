@@ -28,6 +28,60 @@ INVOKE_TIMEOUT_MS = 900_000
 # text only; there is no fixed ref or fixed part number anywhere in this file.
 MCU_HINTS = ("mcu", "主控", "单片机", "微控制器", "微处理器", "microcontroller", "processor", "soc")
 
+# A datasheet-derived custom part carries a pin name -> pin number map so the
+# schematic generator can resolve a design pin (``U1.P3.0``) on a symbol whose
+# wizard-generated pins only have numbers.  The shape is intentionally small and
+# lives on the component, never in a fixed part table.
+_CUSTOM_DEVICE_FIELDS = (
+    "device_uuid",
+    "device_name",
+    "library_uuid",
+    "symbol_uuid",
+    "symbol_name",
+    "symbol_library_uuid",
+    "footprint_uuid",
+    "footprint_name",
+    "footprint_library_uuid",
+    "description",
+)
+
+
+def normalize_pin_map(value: Any) -> dict[str, str]:
+    """Normalize ``{pin name: pin number}`` from a UI choice / uploaded part."""
+    if not isinstance(value, dict):
+        return {}
+    out: dict[str, str] = {}
+    for raw_name, raw_number in value.items():
+        name = str(raw_name or "").strip()
+        number = str(raw_number if raw_number is not None else "").strip()
+        if not name or not number:
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9_.+\-/#]+", name):
+            continue
+        if not re.fullmatch(r"\d{1,3}", number):
+            continue
+        out[name] = number
+    return out
+
+
+def normalize_custom_device(value: Any) -> dict[str, str] | None:
+    """Keep the custom-part record the build needs to place the uploaded device.
+
+    A full result from ``app.custom_part.create_custom_part()`` is accepted too:
+    its nested ``custom_device`` record (with the real library UUIDs) wins over
+    the top-level summary fields.
+    """
+    if not isinstance(value, dict):
+        return None
+    merged = dict(value)
+    nested = value.get("custom_device")
+    if isinstance(nested, dict):
+        merged.update(nested)
+    record = {key: str(merged.get(key) or "").strip() for key in _CUSTOM_DEVICE_FIELDS}
+    if not record["device_uuid"]:
+        return None
+    return {key: item for key, item in record.items() if item}
+
 
 def _run(args: list[str], timeout: int | None = None) -> dict[str, Any]:
     try:
@@ -117,21 +171,34 @@ def _choice_from_spec(spec: dict[str, Any]) -> dict[str, Any] | None:
     mcu = spec.get("mcu") or {}
     for key in ("choice", "selection", "confirmed", "selected"):
         val = mcu.get(key)
-        if isinstance(val, dict) and (val.get("mpn") or val.get("lcsc")):
+        if isinstance(val, dict) and (val.get("mpn") or val.get("lcsc") or val.get("custom_part")):
             return val
         if isinstance(val, str) and val.strip():
             return {"mpn": val.strip()}
     design = spec.get("design") or {}
     for key in ("mcu_choice", "mcu_selection"):
         val = design.get(key)
-        if isinstance(val, dict) and (val.get("mpn") or val.get("lcsc")):
+        if isinstance(val, dict) and (val.get("mpn") or val.get("lcsc") or val.get("custom_part")):
             return val
     comp = find_mcu_component(spec)
+    if comp and comp.get("custom_device"):
+        # The user created a library part from an uploaded datasheet; that is an
+        # explicit confirmation, so a later build may place it directly.
+        return {
+            "mpn": comp.get("confirmed_mpn") or comp.get("mpn") or "",
+            "lcsc": comp.get("lcsc") or "",
+            "package": comp.get("package") or "",
+            "pin_map": comp.get("pin_map") or {},
+            "custom_part": comp["custom_device"],
+            "source": comp.get("confirmed_source") or "user_upload_datasheet",
+        }
     if comp and (comp.get("confirmed") or comp.get("confirmed_mpn")):
         return {
             "mpn": comp.get("confirmed_mpn") or comp.get("mpn"),
             "lcsc": comp.get("lcsc"),
             "package": comp.get("package"),
+            "pin_map": comp.get("pin_map") or {},
+            "custom_part": comp.get("custom_device"),
             "source": comp.get("confirmed_source") or "user",
         }
     return None
@@ -143,6 +210,12 @@ def apply_mcu_choice(spec: dict[str, Any], choice: dict[str, Any] | str | None) 
     This is the backend half of the MCU confirmation loop: the UI sends one of the
     candidates (or an uploaded part) and re-runs ``build``.  The generator never
     calls this on its own, so an MCU is never auto-substituted.
+
+    A custom part created by :mod:`app.custom_part` is passed as
+    ``choice.custom_part`` (the create result) together with
+    ``choice.pin_map`` (datasheet pin name -> symbol pin number).  The map is
+    stored on the component so the schematic JavaScript can resolve design pins
+    such as ``U1.P3.0`` on a wizard-generated numeric-pin symbol.
     """
     out = copy.deepcopy(spec)
     if not choice:
@@ -153,7 +226,17 @@ def apply_mcu_choice(spec: dict[str, Any], choice: dict[str, Any] | str | None) 
         raise ValueError("choice must be an object or an MPN string")
     mpn = str(choice.get("mpn") or choice.get("name") or "").strip()
     lcsc = str(choice.get("lcsc") or choice.get("supplierId") or "").strip().upper()
-    if not mpn and not lcsc:
+    raw_pin_map = choice.get("pin_map")
+    if raw_pin_map is not None and not isinstance(raw_pin_map, dict):
+        raise ValueError("choice.pin_map must be an object mapping pin name -> number")
+    pin_map = normalize_pin_map(raw_pin_map)
+    raw_custom = choice.get("custom_part") or choice.get("custom_device")
+    if raw_custom is None and (choice.get("device_uuid") or choice.get("symbol_uuid")):
+        # A create_custom_part() result passed directly as the choice.
+        raw_custom = choice
+    custom_device = normalize_custom_device(raw_custom)
+    datasheet_pdf = str(choice.get("datasheet_pdf") or "").strip()
+    if not mpn and not lcsc and not custom_device:
         raise ValueError("choice requires mpn and/or lcsc")
     comp = find_mcu_component(out)
     if comp is None:
@@ -167,15 +250,29 @@ def apply_mcu_choice(spec: dict[str, Any], choice: dict[str, Any] | str | None) 
     comp["confirmed"] = True
     comp["confirmed_mpn"] = mpn or str(comp.get("mpn") or "")
     comp["confirmed_source"] = str(choice.get("source") or "user_selection")
+    if pin_map:
+        comp["pin_map"] = pin_map
+    if custom_device:
+        comp["custom_device"] = custom_device
+        comp["confirmed_source"] = str(choice.get("source") or "user_upload_datasheet")
+    if datasheet_pdf:
+        comp["datasheet_pdf"] = datasheet_pdf
     if choice.get("pins") or choice.get("pin_count"):
         comp["pin_count"] = int(choice.get("pins") or choice.get("pin_count"))
     out.setdefault("mcu", {})
-    out["mcu"]["selection"] = {
+    selection = {
         "mpn": mpn or str(comp.get("mpn") or ""),
-        "lcsc": lcsc,
+        "lcsc": lcsc or str(comp.get("lcsc") or ""),
         "package": comp.get("package") or "",
         "source": comp["confirmed_source"],
     }
+    if pin_map:
+        selection["pin_map"] = pin_map
+    if custom_device:
+        selection["custom_part"] = custom_device
+    if datasheet_pdf:
+        selection["datasheet_pdf"] = datasheet_pdf
+    out["mcu"]["selection"] = selection
     return out
 
 
@@ -196,7 +293,29 @@ def mcu_choice_contract() -> dict[str, Any]:
             "lcsc": "<LCSC id if the part was added to the user library>",
             "package": "<package name>",
             "pins": "<pin count>",
+            "pin_map": {"<datasheet pin name>": "<symbol pin number>", "P3.0": "13"},
+            "custom_part": {
+                "device_uuid": "<uuid returned by app.custom_part.create_custom_part>",
+                "library_uuid": "<library uuid from the create result>",
+                "symbol_uuid": "<uuid>",
+                "footprint_uuid": "<uuid>",
+            },
+            "datasheet_pdf": "<path of the uploaded PDF>",
             "source": "user_upload",
+            "create": (
+                "app.custom_part.parse_datasheet_pdf(pdf_path, mpn_hint) -> parsed; "
+                "app.custom_part.create_custom_part(parsed, project_id) -> "
+                "{symbol_uuid, footprint_uuid, device_uuid, pin_map}"
+            ),
+        },
+        "custom_part": {
+            "why": "The exact MPN is not in the system library; the user uploads the official datasheet.",
+            "flow": [
+                "parse_datasheet_pdf() extracts package + pin table (confidence=low is never turned into a part)",
+                "create_custom_part() creates symbol + footprint + device in the writable library",
+                "build(project_id, spec, choice={mpn, pin_map, custom_part}) places that exact device",
+            ],
+            "pin_map": "Maps datasheet pin names (U1.P3.0) to the symbol pin numbers the wizard generated; it is passed on the component and honoured by eda_schematic.js.",
         },
         "regenerate": {
             "python": "app.eda_schematic.build(project_id, spec, choice)",

@@ -602,6 +602,29 @@ function chooseTestpointSymbol(options, required) {
 async function findMatch(c, sysUuid) {
   const kind = kindOf(c);
   c.kind = kind;
+  // A datasheet-derived custom part created by app/custom_part.py is passed in
+  // as c.custom_device.  It already exists in the editor library, so it is the
+  // exact confirmed part: skip the system-library search (and pendingMcu).
+  if (c.custom_device && c.custom_device.device_uuid) {
+    const cd = c.custom_device;
+    const lib = String(cd.library_uuid || '');
+    const symLib = String(cd.symbol_library_uuid || lib);
+    const fpLib = String(cd.footprint_library_uuid || lib);
+    return {
+      kind, matchKind: 'custom_datasheet', score: 1000,
+      match: {
+        uuid: String(cd.device_uuid), libraryUuid: lib, name: String(cd.device_name || c.mpn || ''),
+        symbolName: String(cd.symbol_name || ''), symbolUuid: String(cd.symbol_uuid || ''),
+        symbol: { name: String(cd.symbol_name || ''), uuid: String(cd.symbol_uuid || ''), libraryUuid: symLib },
+        footprintName: String(cd.footprint_name || ''), footprintUuid: String(cd.footprint_uuid || ''),
+        footprint: { name: String(cd.footprint_name || ''), uuid: String(cd.footprint_uuid || ''), libraryUuid: fpLib },
+        classification: [String(c.category || '')].filter(Boolean),
+        description: String(cd.description || 'custom part created from an uploaded datasheet'),
+        otherProperty: {},
+      },
+      candidates: [], raw: [],
+    };
+  }
   const candidates = [];
   const seen = new Set();
   const add = (rows) => {
@@ -866,6 +889,9 @@ for (const c of BOM) {
     matchKind: found.matchKind || '',
     score: found.score || 0,
     match: found.match || null,
+    // Datasheet pin map for a custom device: the instance layer resolves design
+    // pin names (P3.0) through it because the wizard symbol only has numbers.
+    pin_map: c.pin_map || null,
     candidates: found.candidates || [],
     raw: found.raw || [],
   };
@@ -927,6 +953,14 @@ function geomPinForToken(c, token) {
   if (!c.geom || !Array.isArray(c.geom.pins)) return null;
   const t = String(token == null ? '' : token).trim();
   const tn = norm(t);
+  // Datasheet pin_map (pin name -> symbol pin number) for a custom part.  The
+  // wizard-generated symbol only guarantees numbers, so the design token
+  // (U1.P3.0) must be resolved through the map before any name matching.
+  const mapped = c.pin_map && Object.prototype.hasOwnProperty.call(c.pin_map, t) ? c.pin_map[t] : null;
+  if (mapped != null && mapped !== '') {
+    const hit = c.geom.pins.find((p) => String(p.pinNumber || '') === String(mapped));
+    if (hit) return hit;
+  }
   // Polarity aliases: diode symbols use either A/K or A/C (anode/cathode).
   // This is a pin-name alias, not a ref/MPN table.
   const polarity = tn === 'c' ? ['K', 'CATHODE'] : tn === 'k' ? ['C', 'CATHODE'] : [];
