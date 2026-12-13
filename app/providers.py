@@ -4,7 +4,7 @@ import json
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, AsyncIterator, Callable
 
 import httpx
 
@@ -105,6 +105,35 @@ def public_config() -> dict[str, Any]:
         data = get_config().public()
         data.update(_STORAGE)
         return data
+
+
+def is_demo(cfg: ProviderConfig | None = None) -> bool:
+    """True only when a real provider cannot be called.
+
+    This is the single source of truth for the UI's demo badge: being in
+    "DeepSeek" provider with a key is never reported as local control.
+    """
+    current = cfg or get_config()
+    return current.provider == "demo" or not current.api_key
+
+
+def current_label(cfg: ProviderConfig | None = None) -> str:
+    current = cfg or get_config()
+    if is_demo(current):
+        return "demo"
+    return f"{current.provider}:{current.model}"
+
+
+def _demo_meta() -> dict[str, Any]:
+    return {
+        "tokens": None,
+        "tok_per_s": None,
+        "cache_hit": None,
+        "model": "demo",
+        "reasoning_effort": "off",
+        "demo": True,
+        "streaming": False,
+    }
 
 
 def update_config(data: dict[str, Any]) -> dict[str, Any]:
@@ -278,33 +307,60 @@ def demo_reply(text: str, project: dict[str, Any]) -> str:
 async def complete_json(
     system_prompt: str,
     user_prompt: str,
+    on_token: Callable[[str], None] | None = None,
 ) -> tuple[dict[str, Any], str, dict[str, Any]]:
     """Call the configured provider and require a JSON object result.
 
     Returns (data, label, usage). On demo/no-key/invalid JSON, data contains
     {"error": "..."} so the caller can fall back deterministically.
+
+    When ``on_token`` is supplied the request is streamed and each content
+    delta is handed to the callback (used for SSE).  If streaming fails, the
+    request is retried without streaming and the returned meta is marked with
+    ``stream_fallback=True`` and a readable reason; the caller never reports a
+    token stream that did not happen.
     """
     cfg = get_config()
-    if cfg.provider == "demo" or not cfg.api_key:
-        return {"error": "demo"}, "demo", {"tokens": None, "tok_per_s": None, "cache_hit": None, "model": "demo", "reasoning_effort": "off"}
-    url = cfg.base_url.rstrip("/") + "/chat/completions"
+    if is_demo(cfg):
+        return {"error": "demo"}, "demo", _demo_meta()
+    if on_token is not None:
+        try:
+            return await _complete_json_via_stream(system_prompt, user_prompt, on_token, cfg)
+        except Exception as exc:  # noqa: BLE001 - fall back, but label it
+            data, label, meta = await _complete_json_http(system_prompt, user_prompt, cfg)
+            return data, label, {
+                **meta,
+                "streaming": False,
+                "stream_fallback": True,
+                "stream_fallback_reason": f"{type(exc).__name__}: {str(exc)[:160]}",
+            }
+    return await _complete_json_http(system_prompt, user_prompt, cfg)
+
+
+async def _complete_json_http(
+    system_prompt: str,
+    user_prompt: str,
+    cfg: ProviderConfig | None = None,
+) -> tuple[dict[str, Any], str, dict[str, Any]]:
+    current = cfg or get_config()
+    url = current.base_url.rstrip("/") + "/chat/completions"
     payload = {
-        "model": cfg.model,
+        "model": current.model,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
         "temperature": 0.1,
         "response_format": {"type": "json_object"},
-        **_reasoning_body(cfg),
+        **_reasoning_body(current),
     }
     try:
         started = time.perf_counter()
-        async with httpx.AsyncClient(timeout=60) as client:
+        async with httpx.AsyncClient(timeout=90) as client:
             resp = await _post_chat(
                 client,
                 url,
-                {"Authorization": f"Bearer {cfg.api_key}", "Content-Type": "application/json"},
+                {"Authorization": f"Bearer {current.api_key}", "Content-Type": "application/json"},
                 payload,
             )
             resp.raise_for_status()
@@ -327,15 +383,270 @@ async def complete_json(
                 "tokens": usage.get("total_tokens"),
                 "tok_per_s": round(completion / elapsed, 1) if completion else None,
                 "cache_hit": cache_hit,
-                "model": cfg.model,
-                "reasoning_effort": normalize_effort(cfg.reasoning_effort),
+                "model": current.model,
+                "reasoning_effort": normalize_effort(current.reasoning_effort),
                 "elapsed": round(elapsed, 3),
+                "streaming": False,
             }
-            return data, f"{cfg.provider}:{cfg.model}", meta
+            return data, current_label(current), meta
     except Exception as exc:  # noqa: BLE001
         return {"error": f"{type(exc).__name__}: {str(exc)[:160]}"}, "error", _error_meta(
-            cfg, f"{type(exc).__name__}: {str(exc)[:160]}"
+            current, f"{type(exc).__name__}: {str(exc)[:160]}"
         )
+
+
+def _parse_json_content(text: str) -> dict[str, Any]:
+    cleaned = (text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.strip("`")
+        if cleaned.lower().startswith("json"):
+            cleaned = cleaned[4:].lstrip()
+    data = json.loads(cleaned)
+    if not isinstance(data, dict):
+        raise ValueError("expected JSON object")
+    return data
+
+
+async def _complete_json_via_stream(
+    system_prompt: str,
+    user_prompt: str,
+    on_token: Callable[[str], None],
+    cfg: ProviderConfig,
+) -> tuple[dict[str, Any], str, dict[str, Any]]:
+    started = time.perf_counter()
+    parts: list[str] = []
+    meta: dict[str, Any] = {}
+    label = current_label(cfg)
+    async for event in stream_chat(
+        [{"role": "user", "content": user_prompt}],
+        {},
+        system_prompt,
+        temperature=0.1,
+        response_format={"type": "json_object"},
+        cfg=cfg,
+    ):
+        if event.get("type") == "token":
+            text = str(event.get("text") or "")
+            if text:
+                parts.append(text)
+                try:
+                    on_token(text)
+                except Exception:  # noqa: BLE001 - a UI callback must never kill the run
+                    pass
+        elif event.get("type") == "meta":
+            meta = event.get("meta") or {}
+            label = str(event.get("label") or label)
+        elif event.get("type") == "error":
+            raise RuntimeError(event.get("error") or "stream error")
+    content = "".join(parts).strip()
+    if not content:
+        raise RuntimeError("EMPTY_STREAM")
+    data = _parse_json_content(content)
+    elapsed = max(0.001, time.perf_counter() - started)
+    return data, label, {
+        **meta,
+        "streaming": True,
+        "stream_fallback": False,
+        "elapsed": round(elapsed, 3),
+    }
+
+
+async def _stream_attempt(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+) -> AsyncIterator[dict[str, Any]]:
+    """One streaming HTTP attempt.  Yields token/usage/http markers."""
+    async with client.stream("POST", url, headers=headers, json=payload) as resp:
+        if resp.status_code in {400, 422}:
+            body = (await resp.aread()).decode("utf-8", "replace")[:400]
+            yield {"type": "retryable_error", "status": resp.status_code, "body": body}
+            return
+        if resp.status_code >= 400:
+            body = (await resp.aread()).decode("utf-8", "replace")[:400]
+            yield {"type": "http_error", "status": resp.status_code, "body": body}
+            return
+        async for line in resp.aiter_lines():
+            if not line:
+                continue
+            if line.startswith(":"):  # SSE comment / keepalive
+                continue
+            if not line.startswith("data:"):
+                continue
+            raw = line[5:].strip()
+            if not raw or raw == "[DONE]":
+                if raw == "[DONE]":
+                    yield {"type": "end"}
+                    return
+                continue
+            try:
+                chunk = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(chunk.get("error"), dict):
+                yield {"type": "http_error", "status": 200, "body": str(chunk["error"])[:400]}
+                return
+            usage = chunk.get("usage")
+            if isinstance(usage, dict):
+                yield {"type": "usage", "usage": usage}
+            choices = chunk.get("choices")
+            if not isinstance(choices, list) or not choices:
+                continue
+            choice = choices[0] if isinstance(choices[0], dict) else {}
+            delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+            text = delta.get("content")
+            if text:
+                yield {"type": "token", "text": str(text)}
+        yield {"type": "end"}
+
+
+async def stream_chat(
+    messages: list[dict[str, str]],
+    project: dict[str, Any],
+    system_prompt: str | None = None,
+    temperature: float = 0.3,
+    response_format: dict[str, Any] | None = None,
+    cfg: ProviderConfig | None = None,
+) -> AsyncIterator[dict[str, Any]]:
+    """Yield ``token`` events and a final ``meta`` event.
+
+    A streaming failure before any token is emitted falls back to the
+    non-streaming endpoint; the meta event then carries
+    ``streaming=False, fallback=True, fallback_reason`` so the client can say
+    exactly what happened instead of pretending a stream existed.
+    """
+    current = cfg or get_config()
+    last = messages[-1]["content"] if messages else ""
+    if is_demo(current):
+        text = demo_reply(last, project)
+        for index in range(0, len(text), 8):
+            yield {"type": "token", "text": text[index : index + 8]}
+        yield {"type": "meta", "meta": _demo_meta(), "label": "demo"}
+        return
+
+    system = system_prompt or (
+        "你是 BoardBlocks 的开发板设计 Agent。"
+        "用中文回答，简洁、具体。可以自主做合理默认，并把默认记录为 assumption；"
+        "只有硬阻塞或安全风险才问用户。不要声称已经凭空生成真实原理图/PCB。"
+    )
+    url = current.base_url.rstrip("/") + "/chat/completions"
+    headers = {"Authorization": f"Bearer {current.api_key}", "Content-Type": "application/json"}
+    payload: dict[str, Any] = {
+        "model": current.model,
+        "messages": [{"role": "system", "content": system}, *messages[-12:]],
+        "temperature": temperature,
+        "stream": True,
+        **_reasoning_body(current),
+    }
+    if response_format:
+        payload["response_format"] = response_format
+    if current.provider == "deepseek":
+        payload.setdefault("stream_options", {"include_usage": True})
+
+    started = time.perf_counter()
+    emitted = False
+    usage: dict[str, Any] = {}
+    retry_payload = _without_reasoning({key: value for key, value in payload.items() if key != "stream_options"})
+    attempts = [payload]
+    if retry_payload != payload:
+        attempts.append(retry_payload)
+
+    failure = ""
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=20.0)) as client:
+            for index, body in enumerate(attempts):
+                retryable = False
+                async for event in _stream_attempt(client, url, headers, body):
+                    kind = event.get("type")
+                    if kind == "token":
+                        emitted = True
+                        yield {"type": "token", "text": event["text"]}
+                    elif kind == "usage":
+                        usage = event.get("usage") or usage
+                    elif kind == "retryable_error":
+                        retryable = True
+                        failure = f"HTTP {event.get('status')}: {event.get('body')}"
+                        break
+                    elif kind == "http_error":
+                        failure = f"HTTP {event.get('status')}: {event.get('body')}"
+                        raise RuntimeError(failure)
+                if retryable and index + 1 < len(attempts):
+                    continue
+                if retryable:
+                    raise RuntimeError(failure or "streaming request rejected")
+                break
+    except Exception as exc:  # noqa: BLE001
+        reason = failure or f"{type(exc).__name__}: {str(exc)[:160]}"
+        if not emitted:
+            # Real fallback, clearly flagged.  Never fabricate streamed tokens.
+            content, label, fallback_meta = await chat(messages, project, system_prompt)
+            if content:
+                yield {"type": "token", "text": content}
+            yield {
+                "type": "meta",
+                "meta": {
+                    **fallback_meta,
+                    "streaming": False,
+                    "fallback": True,
+                    "fallback_reason": reason,
+                },
+                "label": label,
+            }
+            return
+        yield {
+            "type": "meta",
+            "meta": {
+                "tokens": usage.get("total_tokens"),
+                "tok_per_s": None,
+                "cache_hit": None,
+                "model": current.model,
+                "reasoning_effort": normalize_effort(current.reasoning_effort),
+                "streaming": True,
+                "fallback": False,
+                "error": reason,
+            },
+            "label": current_label(current),
+        }
+        return
+
+    elapsed = max(0.001, time.perf_counter() - started)
+    if not emitted:
+        # A syntactically successful stream that produced no content is not a
+        # usable answer. Use the non-streaming endpoint and label the fallback.
+        content, label, fallback_meta = await chat(messages, project, system_prompt)
+        if content:
+            yield {"type": "token", "text": content}
+        yield {
+            "type": "meta",
+            "meta": {
+                **fallback_meta,
+                "streaming": False,
+                "fallback": True,
+                "fallback_reason": "EMPTY_STREAM",
+            },
+            "label": label,
+        }
+        return
+    completion = int(usage.get("completion_tokens") or 0)
+    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+    cached = usage.get("prompt_cache_hit_tokens")
+    cache_hit = round(float(cached) / prompt_tokens * 100, 1) if cached is not None and prompt_tokens else None
+    yield {
+        "type": "meta",
+        "meta": {
+            "tokens": usage.get("total_tokens"),
+            "tok_per_s": round(completion / elapsed, 1) if completion else None,
+            "cache_hit": cache_hit,
+            "model": current.model,
+            "reasoning_effort": normalize_effort(current.reasoning_effort),
+            "elapsed": round(elapsed, 3),
+            "streaming": True,
+            "fallback": False,
+        },
+        "label": current_label(current),
+    }
+
 
 
 async def chat(
@@ -350,13 +661,14 @@ async def chat(
     """
     cfg = get_config()
     last = messages[-1]["content"] if messages else ""
-    if cfg.provider == "demo" or not cfg.api_key:
-        return demo_reply(last, project), "demo", {"tokens": None, "tok_per_s": None, "cache_hit": None, "model": "demo", "reasoning_effort": "off"}
+    if is_demo(cfg):
+        return demo_reply(last, project), "demo", _demo_meta()
 
     system = system_prompt or (
-        "你是 BoardBlocks 的开发板设计 Intake Agent。"
-        "用中文回答，简洁、具体，优先问一个最关键的问题。"
-        "不要声称已经生成真实原理图/PCB；当前是 P1 设计流程。"
+        "你是 BoardBlocks 的开发板设计 Agent。"
+        "用中文回答，简洁、具体。能合理默认的直接决定并记录 assumption；"
+        "只有硬阻塞或安全风险才问用户，不要用 A/B 问卷反复追问。"
+        "不要声称已经凭空生成真实原理图/PCB。"
     )
 
     base = cfg.base_url.rstrip("/")

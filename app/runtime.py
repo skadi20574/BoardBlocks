@@ -64,10 +64,16 @@ def build(project: dict[str, Any]) -> dict[str, Any]:
             "detail": "已配置 Key" if not demo else "Demo 模式，无需 Key",
         },
         {
+            "id": "web.search",
+            "label": "联网检索 datasheet / 规则",
+            "status": "granted",
+            "detail": "web_search：Bing / DuckDuckGo / 可配置端点；失败会明确报错",
+        },
+        {
             "id": "network.other",
             "label": "其他网络访问",
             "status": "denied",
-            "detail": "仅允许模型 API",
+            "detail": "仅模型 API、datasheet 下载与 web_search",
         },
         {
             "id": "shell.install",

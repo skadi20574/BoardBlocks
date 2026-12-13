@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -12,16 +13,21 @@ from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Response
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import agent, eda, eda_library, eda_schematic, prompts, providers, runtime
+from . import agent, eda, eda_library, eda_schematic, prompts, providers, runtime, streaming, tools_web
 from .demo import STAGES, build_artifacts, now_iso
 from .store import (
+    create_folder,
+    delete_project,
     get_project,
+    list_folders,
     list_projects,
+    move_project,
     new_project,
+    rename_project,
     reset_for_run,
     save_project,
     seed_demo,
@@ -257,6 +263,26 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="BoardBlocks", version="0.1.0-alpha.2", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")
 _TASKS: set[asyncio.Task[Any]] = set()
+_TASKS_BY_PROJECT: dict[str, asyncio.Task[Any]] = {}
+
+
+def _start_task(coro: Any, project_id: str) -> asyncio.Task[Any]:
+    task = asyncio.create_task(coro)
+    _TASKS.add(task)
+    _TASKS_BY_PROJECT[project_id] = task
+
+    def _cleanup(done: asyncio.Task[Any]) -> None:
+        _TASKS.discard(done)
+        if _TASKS_BY_PROJECT.get(project_id) is done:
+            _TASKS_BY_PROJECT.pop(project_id, None)
+
+    task.add_done_callback(_cleanup)
+    return task
+
+
+def _project_task_running(project_id: str) -> bool:
+    task = _TASKS_BY_PROJECT.get(project_id)
+    return bool(task and not task.done())
 
 
 class ProjectIn(BaseModel):
@@ -267,6 +293,19 @@ class ProjectIn(BaseModel):
 
 class MessageIn(BaseModel):
     text: str = Field(min_length=1, max_length=4000)
+
+
+class RenameIn(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+
+
+class FolderIn(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+    parent_id: str | None = Field(default=None, max_length=80)
+
+
+class MoveIn(BaseModel):
+    folder_id: str | None = Field(default=None, max_length=80)
 
 
 class RunIn(BaseModel):
@@ -342,14 +381,25 @@ def _with_runtime(project: dict[str, Any]) -> dict[str, Any]:
         for message in (project.get("messages") or [])
         if isinstance(message, dict)
     ]
+    spec = project.get("spec") if isinstance(project.get("spec"), dict) else {}
+    live_cfg = providers.public_config()
     return {
         **project,
+        "folder_id": project.get("folder_id") or None,
         "messages": messages,
         "runtime": _runtime_view(project),
         "gates": _gates(project),
         "required_artifacts": REQUIRED_ARTIFACTS,
         "subagents": _subagents_view(project, messages),
         "pending_mcu": _pending_mcu_view(project),
+        # Autonomy is explicit, not inferred by the UI: these are the decisions
+        # the agent made on its own and the only questions it considered hard.
+        "autonomy": project.get("autonomy") or spec.get("autonomy") or "ask",
+        "assumptions": spec.get("assumptions") or [],
+        "blocking_questions": spec.get("blocking_questions") or [],
+        "selection_review": spec.get("selection_review") or [],
+        "demo_mode": bool(live_cfg.get("provider") == "demo" or not live_cfg.get("has_key")),
+        "provider_label": providers.current_label(),
     }
 
 
@@ -415,6 +465,7 @@ TOOL_AGENTS: dict[str, dict[str, Any]] = {
     "eda-library": {"id": "eda-library", "name": "嘉立创库核对", "role": "tool", "provider": "eda-library"},
     "eda-mode": {"id": "eda-mode", "name": "EDA 环境快照", "role": "tool", "provider": "eda-mode"},
     "mcu-confirm": {"id": "mcu", "name": "主控确认", "role": "tool", "provider": "mcu-confirm"},
+    "web_search": {"id": "web", "name": "联网检索", "role": "tool", "provider": "web_search"},
 }
 
 
@@ -583,7 +634,9 @@ async def health() -> dict[str, Any]:
         "eda_mode": status.get("mode"),
         "eda_status": status,
         "provider": cfg,
-        "demo_mode": cfg["provider"] == "demo" or not cfg["has_key"],
+        "provider_label": providers.current_label(),
+        "demo_mode": providers.is_demo(),
+        "web_search": {"enabled": tools_web.enabled(), "engine": tools_web._configured_engine()},
         "stages": STAGES,
     }
 
@@ -628,7 +681,72 @@ async def projects() -> list[dict[str, Any]]:
 
 @app.post("/api/projects")
 async def create_project(data: ProjectIn) -> dict[str, Any]:
-    return _with_runtime(new_project(data.name, data.mode, data.description))
+    project = new_project(data.name, data.mode, data.description)
+    # A project created while a real provider is configured must not be
+    # presented as demo/local before the first run.
+    project["demo"] = providers.is_demo()
+    save_project(project)
+    return _with_runtime(project)
+
+
+@app.get("/api/folders")
+async def folders() -> dict[str, Any]:
+    rows = list_folders()
+    return {"ok": True, "folders": rows}
+
+
+@app.post("/api/folders")
+async def add_folder(data: FolderIn) -> dict[str, Any]:
+    try:
+        folder, created = create_folder(data.name, data.parent_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"ok": True, "created": created, "folder": folder, "folders": list_folders()}
+
+
+@app.post("/api/projects/{project_id}/rename")
+async def rename(project_id: str, data: RenameIn) -> dict[str, Any]:
+    try:
+        project = rename_project(project_id, data.name)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    return {"ok": True, "project": _with_runtime(project)}
+
+
+@app.post("/api/projects/{project_id}/move")
+async def move(project_id: str, data: MoveIn) -> dict[str, Any]:
+    if not get_project(project_id):
+        raise HTTPException(status_code=404, detail="project not found")
+    try:
+        project = move_project(project_id, data.folder_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    return {"ok": True, "project": _with_runtime(project)}
+
+
+@app.delete("/api/projects/{project_id}")
+async def remove_project(project_id: str) -> dict[str, Any]:
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    if project.get("running") or _project_task_running(project_id):
+        raise HTTPException(status_code=409, detail="项目正在生成中，请结束或重置后再删除。")
+    removed: list[str] = []
+    design_dir = _design_dir(project_id)
+    if design_dir is not None and design_dir.is_dir():
+        try:
+            shutil.rmtree(design_dir)
+            removed.append(str(design_dir))
+        except OSError:
+            pass
+    if not delete_project(project_id):
+        raise HTTPException(status_code=404, detail="project not found")
+    streaming.broker.reset(project_id)
+    return {"ok": True, "deleted": project_id, "files_removed": removed}
 
 
 @app.get("/api/projects/{project_id}")
@@ -644,7 +762,7 @@ async def run(project_id: str, data: RunIn | None = None) -> dict[str, Any]:
     project = get_project(project_id)
     if not project:
         raise HTTPException(status_code=404, detail="project not found")
-    if project.get("running"):
+    if project.get("running") or _project_task_running(project_id):
         return {"ok": False, "message": "项目正在生成", "project": _with_runtime(project)}
     until = (data.until if data else "schematic") or None
     if until and until not in {s["id"] for s in STAGES}:
@@ -661,10 +779,19 @@ async def run(project_id: str, data: RunIn | None = None) -> dict[str, Any]:
             if not gate["ok"]:
                 return _gate_response(project, prev_id or "", blocking_stage=until)
     reset_for_run(project)
+    stats = project.setdefault("stats", {})
+    stats["rounds"] = int(stats.get("rounds") or 0) + 1
     save_project(project)
-    task = asyncio.create_task(_run_project(project_id, until))
-    _TASKS.add(task)
-    task.add_done_callback(_TASKS.discard)
+    streaming.publish_status(
+        project_id,
+        stage="intake",
+        stage_title="需求",
+        status="running",
+        detail="已启动生成流程",
+        agent=AGENT_MAIN,
+        running=True,
+    )
+    _start_task(_run_project(project_id, until), project_id)
     return {"ok": True, "message": "已开始生成", "project": _with_runtime(project)}
 
 
@@ -678,6 +805,7 @@ async def reset(project_id: str) -> dict[str, Any]:
     project["status"] = "draft"
     project["current_stage"] = "intake"
     save_project(project)
+    streaming.broker.reset(project_id)
     return _with_runtime(project)
 
 
@@ -739,48 +867,230 @@ async def advance(project_id: str, data: AdvanceIn) -> Any:
     }
 
 
-@app.post("/api/projects/{project_id}/message")
-async def message(project_id: str, data: MessageIn) -> dict[str, Any]:
+def _append_message(
+    project: dict[str, Any],
+    message: dict[str, Any],
+    *,
+    stage: str = "",
+    publish: bool = True,
+) -> dict[str, Any]:
+    message.setdefault("at", now_iso())
+    project.setdefault("messages", []).append(message)
+    if publish:
+        streaming.publish_message(str(project.get("id") or ""), message, stage=stage)
+    return message
+
+
+def _merge_request(project: dict[str, Any], text: str) -> None:
+    """Fold a new design description into the existing project (never rebuild it)."""
+    text = (text or "").strip()
+    if not text:
+        return
+    description = str(project.get("description") or "").strip()
+    if text not in description:
+        project["description"] = (description + "\n\n补充需求：" + text).strip() if description else text
+    name = str(project.get("name") or "").strip()
+    if name in {"", "未命名开发板", "未命名", "Untitled"} or not project.get("artifacts"):
+        derived = agent.derive_project_name(text)
+        if derived and (name in {"", "未命名开发板", "未命名", "Untitled"}):
+            project["name"] = derived
+
+
+def _demo_notice() -> str:
+    return (
+        "当前是 Demo 模式（provider=demo 或没有配置 Key）：本轮**不会调用真实模型**，"
+        "只会给出结构化的演示产物。配置 DeepSeek / OpenAI-compatible Key 后会走真实模型与真实阶段。"
+    )
+
+
+def _autonomy_ack(project: dict[str, Any]) -> tuple[str, str]:
+    label = providers.current_label()
+    if providers.is_demo():
+        return _demo_notice() + " 已从设计描述进入流程，但阶段产物会明确标注 demo。", label
+    assumptions = (project.get("spec") or {}).get("assumptions") or []
+    return (
+        f"已自主进入执行（真实模型 {label}）。我会先规划主控/电源/IO/选型/netlist，"
+        "再运行 需求→主控→IO→电源→选型→原理图。"
+        "能合理默认的直接决定并记入 assumptions，只有硬阻塞或安全风险才回来问你。"
+        + (f" 已记录 {len(assumptions)} 条已有 assumption。" if assumptions else "")
+    ), label
+
+
+async def _handle_message(project_id: str, text: str, *, stream_events: bool = False) -> dict[str, Any]:
     project = get_project(project_id)
     if not project:
         raise HTTPException(status_code=404, detail="project not found")
-    text = data.text.strip()
-    project.setdefault("messages", []).append({"role": "user", "content": text, "at": now_iso()})
+    text = (text or "").strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="message text is required")
+
     stats = project.setdefault("stats", {})
     stats["rounds"] = int(stats.get("rounds") or 0) + 1
+    _append_message(project, {"role": "user", "content": text})
 
-    lowered = text.lower()
-    start_words = ("开始", "生成", "run", "跑一下", "出方案")
-    meta: dict[str, Any] | None = None
-    if any(w in lowered for w in start_words):
-        if not project.get("running"):
-            reset_for_run(project)
-            project["running"] = True
-            project["status"] = "running"
+    intent = agent.classify_intent(text, project)
+    if intent.get("auto_decided"):
+        project["autonomy"] = "auto"
+    elif intent.get("action") == "run" and not project.get("autonomy"):
+        project["autonomy"] = "auto"
+    if intent.get("action") == "run" and (
+        int(intent.get("design_score") or 0) > 0 or intent.get("change_hint")
+    ):
+        # Only real design content is merged into requirements; pure commands
+        # such as "开始生成方案" or "你自己决定" must not pollute the spec.
+        _merge_request(project, text)
+
+    result: dict[str, Any] = {"project": project, "intent": intent, "started": False, "reply": ""}
+
+    if intent.get("action") == "run":
+        already = bool(project.get("running")) or _project_task_running(project_id)
+        if already:
+            reply = "这一轮已经在运行了，阶段状态会通过 SSE 实时更新；等它结束后可以继续补充需求。"
+            _append_message(project, {"role": "assistant", "content": reply, "provider": providers.current_label(), "agent": dict(AGENT_MAIN)})
             save_project(project)
-            task = asyncio.create_task(_run_project(project_id, "schematic"))
-            _TASKS.add(task)
-            task.add_done_callback(_TASKS.discard)
-            reply = "开始生成。这是本地控制指令，不消耗模型 token；设计问答仍会走 DeepSeek。流程会依次点亮需求、主控、IO、电源、选型、原理图，并在原理图阶段停下。"
-        else:
-            reply = "已经在生成了，右侧阶段轨会实时更新。"
-        label = "local"
+            result.update({"reply": reply})
+            if stream_events:
+                streaming.publish_done(project_id, project)
+            return result
+
+        project["running"] = True
+        project["status"] = "running"
+        project["current_stage"] = "intake"
+        project["demo"] = providers.is_demo()
+        project.pop("active_agent", None)
+        # Reuse the project's existing requirements/artifacts: a message-driven
+        # run updates the plan and regenerates stages, it does not wipe messages,
+        # folders, MCU confirmations or unrelated artifacts.
+        reply, label = _autonomy_ack(project)
+        _append_message(
+            project,
+            {"role": "assistant", "content": reply, "provider": label, "agent": dict(AGENT_MAIN), "kind": "ack", "streaming": True},
+        )
+        save_project(project)
+        streaming.publish_status(
+            project_id,
+            stage="intake",
+            stage_title="需求",
+            status="running",
+            detail=f"Agent 接受了设计请求（{label}），正在规划并启动阶段运行",
+            agent=AGENT_MAIN,
+            running=True,
+        )
+        _start_task(_run_project(project_id, "schematic"), project_id)
+        result.update({"started": True, "reply": reply})
+        return result
+
+    # Conversational reply: always use the real configured provider.  Demo is
+    # only used when no key/provider exists, and the label says so.
+    history = [
+        {"role": str(m.get("role")), "content": str(m.get("content") or "")}
+        for m in (project.get("messages") or [])[-12:]
+        if isinstance(m, dict) and m.get("role") in {"user", "assistant"}
+    ]
+    system_prompt = prompts.SYSTEM_CHAT
+    meta: dict[str, Any] = {}
+    label = providers.current_label()
+    if stream_events:
+        parts: list[str] = []
+        model_name = "" if providers.is_demo() else providers.get_config().model
+        async for event in providers.stream_chat(history, project, system_prompt):
+            if event.get("type") == "token":
+                chunk = str(event.get("text") or "")
+                if chunk:
+                    parts.append(chunk)
+                    streaming.publish_token(project_id, chunk, agent=AGENT_MAIN, model=model_name, stage=str(project.get("current_stage") or ""))
+            elif event.get("type") == "meta":
+                meta = event.get("meta") or {}
+                label = str(event.get("label") or label)
+            elif event.get("type") == "error":
+                meta = {**meta, "error": str(event.get("error") or "stream error")}
+        reply = "".join(parts).strip()
+        if not reply:
+            reply = "模型没有返回内容。" + (f"错误：{meta.get('error')}" if meta.get("error") else "请检查 Base URL / Model / Key。")
     else:
-        history = [{"role": m["role"], "content": m["content"]} for m in project["messages"][-12:]]
-        system_prompt = prompts.for_stage(project.get("current_stage"))
         reply, label, meta = await providers.chat(history, project, system_prompt)
 
-    if meta:
-        if meta.get("tokens") is not None:
-            stats["tokens"] = int(stats.get("tokens") or 0) + int(meta["tokens"])
-        if meta.get("tok_per_s") is not None:
-            stats["tok_per_s"] = meta["tok_per_s"]
-        if meta.get("cache_hit") is not None:
-            stats["cache_hit"] = meta["cache_hit"]
-
-    project["messages"].append({"role": "assistant", "content": reply, "at": now_iso(), "provider": label})
+    _apply_meta(project, meta)
+    _append_message(
+        project,
+        {
+            "role": "assistant",
+            "content": reply,
+            "provider": label,
+            "agent": dict(AGENT_MAIN),
+            "streaming": bool(meta.get("streaming")),
+            "stream_fallback": bool(meta.get("fallback")),
+            "error": str(meta.get("error") or ""),
+        },
+    )
     save_project(project)
-    return _with_runtime(project)
+    result.update({"reply": reply})
+    if stream_events:
+        streaming.publish_done(project_id, project)
+    return result
+
+
+def _with_message_result(result: dict[str, Any]) -> dict[str, Any]:
+    view = _with_runtime(result["project"])
+    view["started"] = bool(result.get("started"))
+    view["intent"] = result.get("intent") or {}
+    return view
+
+
+@app.post("/api/projects/{project_id}/message")
+async def message(project_id: str, data: MessageIn) -> dict[str, Any]:
+    result = await _handle_message(project_id, data.text, stream_events=False)
+    return _with_message_result(result)
+
+
+def _sse_headers() -> dict[str, str]:
+    return {
+        "Cache-Control": "no-cache, no-transform",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+    }
+
+
+@app.post("/api/projects/{project_id}/message/stream")
+async def message_stream(project_id: str, data: MessageIn) -> StreamingResponse:
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    if not data.text.strip():
+        raise HTTPException(status_code=422, detail="message text is required")
+    # Subscribe before starting work so no event can be missed.
+    queue = streaming.broker.subscribe(project_id, since=None)
+
+    async def orchestrate() -> None:
+        try:
+            await _handle_message(project_id, data.text, stream_events=True)
+        except HTTPException as exc:
+            streaming.publish_error(project_id, str(exc.detail), error="HTTP_ERROR")
+        except Exception as exc:  # noqa: BLE001 - the SSE client must see the failure
+            streaming.publish_error(project_id, f"消息处理失败：{type(exc).__name__}: {exc}", error=type(exc).__name__)
+
+    task = asyncio.create_task(orchestrate())
+    _TASKS.add(task)
+    task.add_done_callback(_TASKS.discard)
+    return StreamingResponse(
+        streaming.broker.sse(project_id, queue),
+        media_type="text/event-stream",
+        headers=_sse_headers(),
+    )
+
+
+@app.get("/api/projects/{project_id}/events")
+async def project_events(project_id: str, since: int = 0) -> StreamingResponse:
+    """Live run events for runs started by /run or an earlier message."""
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    queue = streaming.broker.subscribe(project_id, since=max(0, int(since or 0)))
+    return StreamingResponse(
+        streaming.broker.sse(project_id, queue),
+        media_type="text/event-stream",
+        headers=_sse_headers(),
+    )
 
 
 def _mcu_choice_payload(data: McuChoiceIn) -> dict[str, Any]:
@@ -1192,20 +1502,22 @@ def _apply_eda_result(
         live["eda_mode"] = eda_mode
         live["eda_environment"] = env
         if eda_mode == "offline":
-            live.setdefault("messages", []).append(
+            _append_message(
+                live,
                 {
                     "role": "assistant",
                     "content": (
                         "嘉立创 EDA 当前处于**全离线模式**：在线器件库不可用，"
                         "AT89C51RC-24PU / C613530 等在线器件搜不到。请切换到半离线或在线模式后重试。"
                     ),
-                    "at": now_iso(),
                     "provider": "eda-mode",
                     "agent": dict(TOOL_AGENTS["eda-mode"]),
-                }
+                },
+                stage="schematic",
             )
         missing = eda_result.get("missing") or []
-        live.setdefault("messages", []).append(
+        _append_message(
+            live,
             {
                 "role": "assistant",
                 "content": (
@@ -1215,10 +1527,10 @@ def _apply_eda_result(
                     + (f"库中未找到：{', '.join(str(m.get('ref')) for m in missing[:8])}。" if missing else "")
                     + f" EDA ERC 返回 {len(eda_result.get('erc') or [])} 条；见 eda_schematic*.svg / eda_manifest.json。"
                 ),
-                "at": now_iso(),
                 "provider": "lceda-pro",
                 "agent": dict(TOOL_AGENTS["lceda-pro"]),
-            }
+            },
+            stage="schematic",
         )
     else:
         schematic.append(
@@ -1230,14 +1542,16 @@ def _apply_eda_result(
                 "真实 EDA 原理图生成失败；保留错误现场。",
             )
         )
-        live.setdefault("messages", []).append(
+        _append_message(
+            live,
             {
                 "role": "assistant",
                 "content": f"嘉立创 EDA 原理图生成失败：{eda_result.get('error')}。没有用 Python SVG 冒充成功。",
-                "at": now_iso(),
                 "provider": "lceda-pro",
                 "agent": dict(TOOL_AGENTS["lceda-pro"]),
-            }
+                "status": "error",
+            },
+            stage="schematic",
         )
     stage = next((s for s in live.get("stages", []) if s.get("id") == "schematic"), None)
     if stage is not None:
@@ -1255,10 +1569,20 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
             return
         live["status"] = "running"
         live["current_stage"] = "intake"
+        live["demo"] = providers.is_demo()
         live.setdefault("agent_runs", [])
-        stats = live.setdefault("stats", {})
-        stats["rounds"] = int(stats.get("rounds") or 0) + 1
+        live.setdefault("stats", {})
         save_project(live)
+        active = {**AGENT_PLAN}
+        streaming.publish_status(
+            project_id,
+            stage="intake",
+            stage_title="需求",
+            status="running",
+            detail="规划 Agent 正在分析需求并决定默认项",
+            agent=AGENT_MAIN,
+            running=True,
+        )
 
         # 1) Model plans the design from the user description. No whitelist:
         # model output is accepted as a design draft, then validated by tools
@@ -1273,8 +1597,13 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
                 "stage": "plan",
             },
         )
+        model_name = "demo" if providers.is_demo() else providers.get_config().model
+
+        def on_plan_token(text: str) -> None:
+            streaming.publish_token(project_id, text, agent=active, model=model_name, stage="plan")
+
         try:
-            plan_data, plan_meta = await agent.plan(live)
+            plan_data, plan_meta = await agent.plan(live, on_token=on_plan_token)
         finally:
             _set_active_agent(project_id, None)
         live = get_project(project_id) or live
@@ -1292,38 +1621,181 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
             _apply_meta(live, plan_meta)
             _record_agent_run(live, "plan", plan_data, plan_meta, accepted)
             mcu = live["spec"].get("mcu", {})
-            live.setdefault("messages", []).append(
+            assumptions = live["spec"].get("assumptions") or []
+            review = live["spec"].get("selection_review") or []
+            _append_message(
+                live,
                 {
                     "role": "assistant",
                     "content": (
                         f"规划 Agent（{plan_meta.get('label', 'model')}）已完成："
                         f"主控 {mcu.get('part', 'unknown')}，"
                         f"器件 {len(live['spec'].get('design', {}).get('components', []))} 个，"
-                        f"网络 {len(live['spec'].get('design', {}).get('nets', []))} 个。"
-                        "产物见 intake/agent_plan.json；下一步由 datasheet 和工具校验。"
+                        f"网络 {len(live['spec'].get('design', {}).get('nets', []))} 个；"
+                        f"自主 assumptions {len(assumptions)} 条，NEEDS_REVIEW {len(review)} 条。"
+                        "产物见 intake/agent_plan.json；datasheet 与工具校验随后进行。"
                     ),
-                    "at": now_iso(),
                     "provider": plan_meta.get("label", ""),
                     "agent": dict(AGENT_PLAN),
-                }
+                },
+                stage="plan",
             )
             save_project(live)
+            web = plan_meta.get("web_search")
+            if isinstance(web, dict) and not web.get("ok"):
+                errors = "；".join(str(item) for item in (web.get("errors") or [])[:3])
+                _append_message(
+                    live,
+                    {
+                        "role": "assistant",
+                        "content": (
+                            f"web_search 没有返回可用结果（{web.get('error') or 'SEARCH_UNAVAILABLE'}）"
+                            + (f"：{errors}" if errors else "")
+                            + "。本轮不使用任何伪造 URL，缺少证据的字段保持 NEEDS_REVIEW。"
+                        ),
+                        "provider": "web_search",
+                        "agent": dict(TOOL_AGENTS["web_search"]),
+                        "status": "warning",
+                    },
+                    stage="plan",
+                )
+            elif isinstance(web, dict) and web.get("ok"):
+                urls = [str(row.get("url") or "") for row in (web.get("results") or [])[:4] if row.get("url")]
+                _append_message(
+                    live,
+                    {
+                        "role": "assistant",
+                        "content": "web_search 已返回真实资料：" + "；".join(urls) + "。以上 URL 作为 datasheet/规则证据使用。",
+                        "provider": "web_search",
+                        "agent": dict(TOOL_AGENTS["web_search"]),
+                    },
+                    stage="plan",
+                )
+            save_project(live)
+            hard = live["spec"].get("blocking_questions") or []
+            if hard:
+                # Only a genuine hard blocker stops the run.  Every soft
+                # question was already converted into an assumption by apply_plan.
+                lines = []
+                for question in hard[:5]:
+                    options = " / ".join(question.get("options") or [])
+                    lines.append(
+                        f"- {question.get('question')}"
+                        + (f"（为什么是阻塞：{question.get('why_blocking')}）" if question.get("why_blocking") else "")
+                        + (f" 可选：{options}" if options else "")
+                    )
+                content = "需要你确认（硬阻塞 / 安全风险，不属于可默认选型）：\n" + "\n".join(lines)
+                _append_message(
+                    live,
+                    {"role": "assistant", "content": content, "provider": plan_meta.get("label", ""), "agent": dict(AGENT_PLAN)},
+                    stage="plan",
+                )
+                live["status"] = "blocked"
+                live["running"] = False
+                live.pop("active_agent", None)
+                stage_obj = next((s for s in live.get("stages", []) if s.get("id") == "intake"), None)
+                if stage_obj is not None:
+                    stage_obj["status"] = "blocked"
+                save_project(live)
+                streaming.publish_status(
+                    project_id,
+                    stage="intake",
+                    stage_title="需求",
+                    status="blocked",
+                    detail="存在硬阻塞/安全风险，等待用户确认",
+                    agent=AGENT_PLAN,
+                    running=False,
+                )
+                streaming.publish_done(project_id, live)
+                return
         else:
             _record_agent_run(live, "plan", None, plan_meta)
-            live.setdefault("messages", []).append(
+            error_text = str(plan_meta.get("error", "unknown"))
+            message_text = (
+                f"规划模型调用失败：{error_text}。{_demo_notice()}"
+                if providers.is_demo()
+                else f"规划模型调用失败：{error_text}。已保留现有设计/产物，不会伪造模型结果。"
+            )
+            _append_message(
+                live,
                 {
                     "role": "assistant",
-                    "content": f"规划模型调用失败：{plan_meta.get('error', 'unknown')}。已保留确定性兜底，不会伪造模型结果。",
-                    "at": now_iso(),
-                    "provider": "error",
+                    "content": message_text,
+                    "provider": "demo" if providers.is_demo() else "error",
                     "agent": dict(AGENT_PLAN),
-                }
+                    "status": "error",
+                },
+                stage="plan",
             )
             save_project(live)
 
         # 2) Datasheet fetching is blocking I/O; keep the event loop responsive
         # so the UI can still render stage progress while PDFs download.
-        artifacts = await asyncio.to_thread(build_artifacts, live["spec"], True)
+        streaming.publish_status(
+            project_id,
+            stage="sourcing",
+            stage_title="选型",
+            status="running",
+            detail="正在生成产物、抓取 datasheet 并核对证据",
+            agent=AGENT_MAIN,
+            running=True,
+        )
+        try:
+            artifacts = await asyncio.to_thread(build_artifacts, live["spec"], True)
+        except ValueError as exc:
+            message = (
+                f"产物生成被拒绝：{exc}。"
+                + (" 当前是 Demo 模式，没有真实模型规划，不会伪造完整设计。" if providers.is_demo() else " 请检查模型返回的 components/nets 是否完整。")
+            )
+            _append_message(
+                live,
+                {"role": "assistant", "content": message, "provider": "demo" if providers.is_demo() else "error", "agent": dict(AGENT_PLAN), "status": "error"},
+                stage="intake",
+            )
+            live["status"] = "failed"
+            live["running"] = False
+            live.pop("active_agent", None)
+            save_project(live)
+            streaming.publish_status(
+                project_id,
+                stage="intake",
+                stage_title="需求",
+                status="failed",
+                detail=message,
+                agent=AGENT_PLAN,
+                running=False,
+            )
+            streaming.publish_error(project_id, message, error=type(exc).__name__, stage="intake")
+            streaming.publish_done(project_id, live)
+            return
+
+        spec_now = live.get("spec") or {}
+        if spec_now.get("assumptions") or spec_now.get("selection_review"):
+            artifacts.setdefault("intake", []).append(
+                _artifact(
+                    "assumptions",
+                    "assumptions.json",
+                    "json",
+                    {
+                        "autonomy": live.get("autonomy") or spec_now.get("autonomy") or "ask",
+                        "assumptions": spec_now.get("assumptions") or [],
+                        "blocking_questions": spec_now.get("blocking_questions") or [],
+                        "selection_review": spec_now.get("selection_review") or [],
+                    },
+                    "Agent 自主决定记录（assumption）与 NEEDS_REVIEW 清单；不是免检结论。",
+                )
+            )
+        web_research = plan_meta.get("web_search")
+        if isinstance(web_research, dict):
+            artifacts.setdefault("intake", []).append(
+                _artifact(
+                    "web_research",
+                    "web_research.json",
+                    "json",
+                    web_research,
+                    "真实 web_search 工具结果与失败尝试；只引用返回的 URL。",
+                )
+            )
 
         # Real lceda-pro schematic draft. This is deliberately separate from
         # the Python netlist view: it places library symbols, adds power/ground
@@ -1339,6 +1811,15 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
                     "detail": "正在放置符号 / 连线 / 导出 SVG / 运行 EDA ERC",
                     "stage": "schematic",
                 },
+            )
+            streaming.publish_status(
+                project_id,
+                stage="schematic",
+                stage_title="原理图",
+                status="running",
+                detail="嘉立创 EDA 正在放置符号、连线、导出 SVG 并运行 ERC",
+                agent=TOOL_AGENTS["lceda-pro"],
+                running=True,
             )
             try:
                 eda_result = await asyncio.to_thread(
@@ -1377,6 +1858,15 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
                     "stage": "sourcing",
                 },
             )
+            streaming.publish_status(
+                project_id,
+                stage="sourcing",
+                stage_title="选型",
+                status="running",
+                detail="正在核对关键器件的嘉立创 EDA 系统库型号 / 封装 / 替代料",
+                agent=TOOL_AGENTS["eda-library"],
+                running=True,
+            )
             try:
                 lib = await asyncio.to_thread(eda_library.check_parts, critical)
             finally:
@@ -1395,21 +1885,24 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
                 missing = [r for r in lib.get("results", []) if r["status"] in {"missing", "error"}]
                 alternatives = [r for r in lib.get("results", []) if r["status"] == "alternative"]
                 if missing:
-                    live.setdefault("messages", []).append(
+                    _append_message(
+                        live,
                         {
                             "role": "assistant",
                             "content": (
-                                "嘉立创库核对需要你确认："
-                                + "；".join(f"{r['ref']} {r['mpn']} 缺失" for r in missing)
-                                + "。可以改选同定义器件，或上传封装/引脚定义。"
+                                "嘉立创库核对："
+                                + "；".join(f"{r['ref']} {r['mpn']} 未精确命中" for r in missing)
+                                + "。已标记 NEEDS_REVIEW，本轮继续，不阻塞；"
+                                "投板前可以指定替代料或上传封装/引脚定义。"
                             ),
-                            "at": now_iso(),
                             "provider": "eda-library",
                             "agent": dict(TOOL_AGENTS["eda-library"]),
-                        }
+                        },
+                        stage="sourcing",
                     )
                 elif alternatives:
-                    live.setdefault("messages", []).append(
+                    _append_message(
+                        live,
                         {
                             "role": "assistant",
                             "content": (
@@ -1419,12 +1912,12 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
                                     + ", ".join(a.get("name", "") for a in r.get("alternatives", [])[:3])
                                     for r in alternatives
                                 )
-                                + "。请确认替代料后再继续。"
+                                + "。已标记 NEEDS_REVIEW，本轮继续；投板前再确认替代料。"
                             ),
-                            "at": now_iso(),
                             "provider": "eda-library",
                             "agent": dict(TOOL_AGENTS["eda-library"]),
-                        }
+                        },
+                        stage="sourcing",
                     )
             save_project(live)
 
@@ -1438,6 +1931,10 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
                     "model": plan_meta.get("model", ""),
                     "accepted": accepted,
                     "error": plan_meta.get("error", ""),
+                    "streaming": bool(plan_meta.get("streaming")),
+                    "stream_fallback": bool(plan_meta.get("stream_fallback")),
+                    "stream_fallback_reason": plan_meta.get("stream_fallback_reason", ""),
+                    "web_search": plan_meta.get("web_search") or {},
                     "plan": plan_data,
                 },
                 "模型规划结果；后续由 datasheet/netlist 工具校验，不是免检结论。",
@@ -1455,6 +1952,15 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
             live["current_stage"] = stage["id"]
             live["status"] = "running"
             save_project(live)
+            streaming.publish_status(
+                project_id,
+                stage=stage["id"],
+                stage_title=stage["title"],
+                status="running",
+                detail=str(stage.get("description") or ""),
+                agent=AGENT_MAIN,
+                running=True,
+            )
             await asyncio.sleep(0.45)
             stage_artifacts = artifacts.get(stage["id"], [])
 
@@ -1483,15 +1989,45 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
                         "stage": f"{stage['id']}.review",
                     },
                 )
+                streaming.publish_status(
+                    project_id,
+                    stage=f"{stage['id']}.review",
+                    stage_title=f"{stage['title']}审查",
+                    status="running",
+                    detail=f"独立审查「{stage['title']}」的 netlist / 工具检查结果",
+                    agent=AGENT_REVIEW,
+                    running=True,
+                )
+
+                def on_review_token(text: str, _stage: str = str(stage["id"])) -> None:
+                    streaming.publish_token(project_id, text, agent=AGENT_REVIEW, model=model_name, stage=_stage)
+
                 try:
-                    review_data, review_meta = await agent.review(stage["id"], live, payload)
+                    review_data, review_meta = await agent.review(stage["id"], live, payload, on_token=on_review_token)
                 finally:
                     _set_active_agent(project_id, None)
                 live = get_project(project_id) or live
                 _apply_meta(live, review_meta)
                 _record_agent_run(live, f"{stage['id']}.review", review_data, review_meta)
                 review = review_data or {}
-                live.setdefault("messages", []).append(
+                review_web = review_meta.get("web_search")
+                if isinstance(review_web, dict) and not review_web.get("ok"):
+                    _append_message(
+                        live,
+                        {
+                            "role": "assistant",
+                            "content": (
+                                f"「{stage['title']}」审查阶段的 web_search 失败（{review_web.get('error') or 'SEARCH_UNAVAILABLE'}）；"
+                                "审查仅基于已有工具结果，不伪造外部 URL。"
+                            ),
+                            "provider": "web_search",
+                            "agent": dict(TOOL_AGENTS["web_search"]),
+                            "status": "warning",
+                        },
+                        stage=stage["id"],
+                    )
+                _append_message(
+                    live,
                     {
                         "role": "assistant",
                         "content": (
@@ -1499,10 +2035,10 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
                             f"{str(review.get('summary') or review_meta.get('error') or '无摘要')[:240]}"
                             f"；问题 {len(review.get('issues') or [])} 条。见 agent_review.json。"
                         ),
-                        "at": now_iso(),
                         "provider": review_meta.get("label", ""),
                         "agent": dict(AGENT_REVIEW),
-                    }
+                    },
+                    stage=stage["id"],
                 )
                 stage_artifacts.append(
                     _artifact(
@@ -1513,6 +2049,8 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
                             "provider": review_meta.get("label", ""),
                             "model": review_meta.get("model", ""),
                             "error": review_meta.get("error", ""),
+                            "streaming": bool(review_meta.get("streaming")),
+                            "web_search": review_meta.get("web_search") or {},
                             "review": review_data,
                         },
                         "模型独立审查；只作证据，不替代工具检查。",
@@ -1525,6 +2063,17 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
             stats = live.setdefault("stats", {})
             stats["steps"] = int(stats.get("steps") or 0) + 1
             save_project(live)
+            for artifact in stage_artifacts:
+                streaming.publish_artifact(project_id, stage["id"], artifact)
+            streaming.publish_status(
+                project_id,
+                stage=stage["id"],
+                stage_title=stage["title"],
+                status="done",
+                detail=f"「{stage['title']}」完成，产物 {len(stage_artifacts)} 个",
+                agent=AGENT_MAIN,
+                running=True,
+            )
             if until_stage and stage["id"] == until_stage:
                 break
         live = get_project(project_id)
@@ -1534,14 +2083,38 @@ async def _run_project(project_id: str, until_stage: str | None = None) -> None:
             live.pop("active_agent", None)
             live["current_stage"] = until_stage or "bringup"
             save_project(live)
-    except Exception:
+            streaming.publish_status(
+                project_id,
+                stage=live["current_stage"],
+                stage_title=next((s["title"] for s in STAGES if s["id"] == live["current_stage"]), ""),
+                status="done",
+                detail="方案生成完成",
+                agent=AGENT_MAIN,
+                running=False,
+            )
+            streaming.publish_done(project_id, live)
+    except Exception as exc:  # noqa: BLE001 - the run must always terminate visibly
         live = get_project(project_id)
+        message = f"生成流程失败：{type(exc).__name__}: {exc}"
         if live:
+            _append_message(
+                live,
+                {"role": "assistant", "content": message, "provider": "error", "agent": dict(AGENT_MAIN), "status": "error"},
+            )
             live["status"] = "failed"
             live["running"] = False
             live.pop("active_agent", None)
             save_project(live)
-        raise
+            streaming.publish_status(
+                project_id,
+                stage=str(live.get("current_stage") or "intake"),
+                status="failed",
+                detail=message,
+                agent=AGENT_MAIN,
+                running=False,
+            )
+        streaming.publish_error(project_id, message, error=type(exc).__name__, stage=str((live or {}).get("current_stage") or ""))
+        streaming.publish_done(project_id, live or {})
 
 
 @app.exception_handler(Exception)

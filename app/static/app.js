@@ -1,16 +1,29 @@
 const DISMISS_KEY = "boardblocks.notice.dismissed";
 const RAIL_KEY = "boardblocks.rail.collapsed";
+const THEME_KEY = "boardblocks.theme";
+const FOLDER_OPEN_KEY = "boardblocks.folders.closed";
 const NOTICE_LIMIT = 8;
 
 const state = {
   health: null,
   settings: null,
   projects: [],
+  folders: [],
+  foldersLoaded: false,
+  foldersError: "",
+  folderClosed: loadFolderClosed(),
+  projectBoardOpen: false,
+  contextProjectId: null,
+  prompt: null,
+  confirm: null,
+  moveProjectId: null,
+  dragProjectId: null,
   project: null,
   stageId: null,
   artifactId: null,
   pollTimer: null,
   busy: false,
+  stream: null,
   edaStatus: null,
   gateNotice: null,
   notices: [],
@@ -36,6 +49,23 @@ function loadDismissed() {
     return Array.isArray(raw) ? raw.filter((item) => typeof item === "string") : [];
   } catch {
     return [];
+  }
+}
+
+function loadFolderClosed() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(FOLDER_OPEN_KEY) || "[]");
+    return new Set(Array.isArray(raw) ? raw.filter((item) => typeof item === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function persistFolderClosed() {
+  try {
+    localStorage.setItem(FOLDER_OPEN_KEY, JSON.stringify([...state.folderClosed]));
+  } catch {
+    /* localStorage unavailable: collapse state lasts for this page. */
   }
 }
 
@@ -546,6 +576,43 @@ function toggleRail() {
   applyRailCollapsed(!railCollapsed());
 }
 
+/* --- dark / light theme ----------------------------------------------------
+   The whole workbench palette is CSS variables. Only the html[data-theme]
+   attribute changes here; a stored choice is applied by the inline <head>
+   script before first paint so there is no dark flash on reload. */
+
+function themeName() {
+  return document.documentElement.dataset.theme === "light" ? "light" : "dark";
+}
+
+function applyTheme(theme, { persist = true } = {}) {
+  const name = theme === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = name;
+  const button = $("#themeToggle");
+  if (button) {
+    const light = name === "light";
+    button.setAttribute("aria-pressed", String(light));
+    button.title = light ? "当前浅色主题；点击切换到深色工作台（本地记住）" : "当前深色工作台；点击切换到浅色主题（本地记住）";
+    const label = $("#themeToggleLabel");
+    if (label) label.textContent = light ? "深色" : "浅色";
+    const icon = $("#themeToggleIcon");
+    if (icon) icon.textContent = light ? "☾" : "☀";
+  }
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute("content", name === "light" ? "#eef3f1" : "#050708");
+  if (persist) {
+    try {
+      localStorage.setItem(THEME_KEY, name);
+    } catch {
+      /* localStorage unavailable: theme still applies for this page. */
+    }
+  }
+}
+
+function toggleTheme() {
+  applyTheme(themeName() === "light" ? "dark" : "light");
+}
+
 /* --- agent grouping (messages[].agent from the backend) -------------------- */
 
 const TOOL_AGENT_FALLBACK = {
@@ -977,10 +1044,17 @@ function renderTop() {
   $("#modeBadge").textContent = p?.mode === "pro" ? "PRO MODE" : "GUIDED MODE";
   $("#railCount").textContent = `${String(p?.stages?.length || 8).padStart(2, "0")} NODES`;
 
-  const select = $("#projectSelect");
-  const options = state.projects.map((item) => `<option value="${esc(item.id)}">${esc(item.name)}</option>`).join("");
-  select.innerHTML = options || `<option value="">尚无项目</option>`;
-  if (p) select.value = p.id;
+  const button = $("#projectSelect");
+  const nameEl = $("#projectCurrentName");
+  const metaEl = $("#projectCurrentMeta");
+  if (nameEl) nameEl.textContent = p?.name || (state.projects.length ? "选择项目" : "尚无项目");
+  if (metaEl) {
+    const stage = p ? currentStage() : null;
+    metaEl.textContent = p
+      ? `${stage?.title || p.current_stage || "项目"} · ${p.running ? "生成中" : p.status === "done" ? "完成" : p.status || "草稿"}`
+      : `${state.projects.length} 个项目`;
+  }
+  if (button) button.title = p ? `项目：${p.name} · 点击打开项目库` : "打开项目库";
 }
 
 function renderStages() {
@@ -1252,6 +1326,69 @@ function renderAgentView() {
   log.scrollTop = log.scrollHeight;
 }
 
+function activeStream(project = state.project) {
+  if (!state.stream || !project) return null;
+  return String(state.stream.projectId) === String(project.id) ? state.stream : null;
+}
+
+function streamMessageHtml(stream) {
+  return `
+    <div class="msg user stream-msg" data-stream-role="user">
+      <div class="who">YOU <span class="stream-live">LIVE</span></div>
+      <div class="bubble">${esc(stream.userText)}</div>
+    </div>
+    <div class="msg assistant stream-msg" data-stream-role="assistant">
+      <div class="who">BOARDBLOCKS${stream.active ? ' <span class="stream-live">STREAMING</span>' : ""}</div>
+      <div class="bubble streaming${stream.error ? " stream-error" : ""}" id="streamAssistantBubble">
+        <div class="stream-status" id="streamStatus" title="${esc(stream.statusDetail || "")}">
+          <i></i>
+          <span id="streamStatusText">${esc(stream.statusText || "规划中…")}</span>
+          ${stream.statusPhase ? `<span class="stream-phase" id="streamStatusPhase">${esc(stream.statusPhase)}</span>` : ""}
+        </div>
+        <div class="stream-text" id="streamAssistantText">${esc(stream.assistantText || "")}</div>
+        <div class="stream-error-text" id="streamErrorText"${stream.error ? "" : " hidden"}>${esc(stream.error || "")}</div>
+      </div>
+    </div>`;
+}
+
+function updateStreamDom({ scroll = true } = {}) {
+  const stream = state.stream;
+  if (!stream) return;
+  const log = $("#chatLog");
+  const stick = log ? log.scrollHeight - log.scrollTop - log.clientHeight < 160 : false;
+  const text = $("#streamAssistantText");
+  if (text) text.textContent = stream.assistantText || "";
+  const statusText = $("#streamStatusText");
+  if (statusText) statusText.textContent = stream.statusText || (stream.active ? "规划中…" : "已停止");
+  const status = $("#streamStatus");
+  if (status) {
+    status.title = stream.statusDetail || "";
+    let phase = $("#streamStatusPhase");
+    if (stream.statusPhase) {
+      if (!phase) {
+        phase = document.createElement("span");
+        phase.className = "stream-phase";
+        phase.id = "streamStatusPhase";
+        status.appendChild(phase);
+      }
+      phase.textContent = stream.statusPhase;
+    } else if (phase) {
+      phase.remove();
+    }
+  }
+  const bubble = $("#streamAssistantBubble");
+  if (bubble) {
+    bubble.classList.toggle("streaming", !!stream.active && !stream.error);
+    bubble.classList.toggle("stream-error", !!stream.error);
+  }
+  const errorText = $("#streamErrorText");
+  if (errorText) {
+    errorText.hidden = !stream.error;
+    errorText.textContent = stream.error || "";
+  }
+  if (scroll && stick && log) log.scrollTop = log.scrollHeight;
+}
+
 function renderChat() {
   renderAgentStrip();
   const log = $("#chatLog");
@@ -1269,7 +1406,8 @@ function renderChat() {
   $(".chat-panel").classList.remove("viewing-agent");
   $("#agentView").hidden = true;
   const mainMessages = (p.messages || []).filter(isMainConversation);
-  if (!mainMessages.length) {
+  const stream = activeStream(p);
+  if (!mainMessages.length && !stream) {
     log.innerHTML = `<div class="empty"><div class="empty-mark">＋</div><p>主对话还没有消息</p><small>子代理默认折叠在上方一条；展开可看全部文本</small></div>`;
     return;
   }
@@ -1281,7 +1419,7 @@ function renderChat() {
       ? `<div class="meta">local control · no model call</div>`
       : (m.provider ? `<div class="meta">${esc(m.provider)}</div>` : "");
     return `<div class="msg ${role}"><div class="who">${who}</div><div class="bubble">${inlineMarkdown(esc(m.content))}</div>${meta}</div>`;
-  }).join("");
+  }).join("") + (stream ? streamMessageHtml(stream) : "");
   log.scrollTop = log.scrollHeight;
 }
 
@@ -1346,7 +1484,13 @@ function renderArtifact(artifact, view, note) {
   const kind = artifact.kind;
   if (kind === "svg") {
     const wide = artifact.id === "schematic_svg" || artifact.id === "board_svg";
-    view.innerHTML = `<div class="svg-scroll ${wide ? "wide" : ""}">${content || ""}</div>`;
+    // Locally rendered vector artifacts bake the dark palette into the SVG;
+    // light mode inverts them. EDA-exported SVGs use a white canvas and are
+    // left untouched.
+    const autoInvert = artifact.id === "schematic_svg"
+      || artifact.id === "board_svg"
+      || String(content || "").includes('fill="#060a0c"');
+    view.innerHTML = `<div class="svg-scroll ${wide ? "wide " : ""}${autoInvert ? "svg-auto-invert" : ""}">${content || ""}</div>`;
     const svg = view.querySelector("svg");
     if (svg) {
       svg.style.cursor = "zoom-in";
@@ -1464,6 +1608,8 @@ function renderAll() {
 
 async function selectProject(id, { clearNotices = true } = {}) {
   if (!id) return;
+  if (state.stream && state.stream.projectId !== String(id)) cancelStream("已切换项目");
+  closeBlockingPanels();
   try {
     const project = await api(`/api/projects/${encodeURIComponent(id)}`);
     state.project = project;
@@ -1490,7 +1636,589 @@ async function selectProject(id, { clearNotices = true } = {}) {
 }
 
 async function refreshProjects() {
-  state.projects = await api("/api/projects");
+  const data = await api("/api/projects");
+  const normalized = normalizeProjectList(data);
+  state.projects = normalized.projects;
+  if (normalized.folders) {
+    state.folders = normalizeFolders(normalized.folders);
+    state.foldersLoaded = true;
+    state.foldersError = "";
+  }
+}
+
+/* --- project library: folders, rename, move, delete ------------------------
+   New backend contract (being implemented in parallel):
+     POST   /api/folders                      {name}
+     GET    /api/folders
+     POST   /api/projects/{id}/rename         {name}
+     POST   /api/projects/{id}/move           {folder_id | null}
+     DELETE /api/projects/{id}
+   Until an endpoint answers 2xx nothing is written to local state: missing
+   folders are surfaced as an explicit "接口未就绪" banner instead of a fake
+   local folder. */
+
+const STAGE_LABELS = {
+  intake: "需求", mcu: "主控", io: "IO 规划", power: "电源", sourcing: "选型",
+  schematic: "原理图", pcb: "PCB", fab: "制造包", bringup: "上电测试",
+};
+const PROJECT_STATUS_LABELS = { draft: "草稿", running: "生成中", done: "完成", failed: "失败" };
+
+function normalizeProjectList(data) {
+  if (Array.isArray(data)) return { projects: data.filter((item) => item && item.id), folders: null };
+  const list = Array.isArray(data?.projects) ? data.projects : Array.isArray(data?.items) ? data.items : null;
+  if (list) {
+    return {
+      projects: list.filter((item) => item && item.id),
+      folders: Array.isArray(data.folders) ? data.folders : Array.isArray(data.items_folders) ? data.items_folders : null,
+    };
+  }
+  return { projects: [], folders: null };
+}
+
+function normalizeFolders(data) {
+  const raw = Array.isArray(data) ? data
+    : Array.isArray(data?.folders) ? data.folders
+      : Array.isArray(data?.items) ? data.items : [];
+  return raw
+    .filter((item) => item && (item.id || item.name))
+    .map((item) => ({
+      id: String(item.id || item.folder_id || item.name),
+      name: String(item.name || item.title || item.id || "未命名文件夹"),
+      parent_id: item.parent_id || null,
+    }));
+}
+
+function folderIdOf(project) {
+  if (!project) return "";
+  if (project.folder_id) return String(project.folder_id);
+  if (project.folderId) return String(project.folderId);
+  if (project.folder?.id) return String(project.folder.id);
+  if (project.folder?.folder_id) return String(project.folder.folder_id);
+  return "";
+}
+
+function projectById(id) {
+  return state.projects.find((item) => String(item.id) === String(id)) || null;
+}
+
+function folderLabel(folderId) {
+  if (!folderId) return "未分组";
+  return state.folders.find((folder) => String(folder.id) === String(folderId))?.name || "未分组";
+}
+
+function projectGroups() {
+  const known = new Set(state.folders.map((folder) => String(folder.id)));
+  const groups = state.folders.map((folder) => ({
+    id: String(folder.id),
+    key: `folder:${folder.id}`,
+    name: folder.name,
+    folder: true,
+    projects: [],
+  }));
+  const map = new Map(groups.map((group) => [group.id, group]));
+  const ungrouped = { id: "", key: "folder:__unfiled__", name: "未分组", folder: false, projects: [] };
+  for (const project of state.projects) {
+    const fid = folderIdOf(project);
+    const group = (fid && known.has(fid) ? map.get(fid) : null) || ungrouped;
+    group.projects.push(project);
+  }
+  groups.push(ungrouped);
+  return groups;
+}
+
+function projectMeta(project) {
+  const bits = [STAGE_LABELS[project.current_stage] || project.current_stage || "需求"];
+  if (project.running) bits.push("生成中");
+  else if (project.status) bits.push(PROJECT_STATUS_LABELS[project.status] || project.status);
+  if (Number.isFinite(Number(project.artifact_count))) bits.push(`${Number(project.artifact_count)} 产物`);
+  if (project.updated_at) {
+    try {
+      bits.push(new Date(project.updated_at).toLocaleString("zh-CN", {
+        month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
+      }));
+    } catch { /* keep the other bits */ }
+  }
+  return bits.join(" · ");
+}
+
+function renderProjectBoard() {
+  const board = $("#projectBoard");
+  const body = $("#projectBoardBody");
+  if (!board || !body) return;
+  if (!state.projectBoardOpen) {
+    board.hidden = true;
+    return;
+  }
+  board.hidden = false;
+  $("#projectSelect").setAttribute("aria-expanded", "true");
+  $("#projectBoardTitle").textContent = `${state.projects.length} 个项目 · ${state.folders.length} 个文件夹`;
+  const note = $("#projectBoardNote");
+  if (state.foldersError) {
+    note.hidden = false;
+    note.textContent = `${state.foldersError}。文件夹分组和拖拽仍按占位显示；创建/移动失败会明确报错，不会在本地伪造成功。`;
+  } else {
+    note.hidden = true;
+    note.textContent = "";
+  }
+  const groups = projectGroups();
+  body.innerHTML = groups.map((group) => {
+    const closed = state.folderClosed.has(group.key);
+    const rows = group.projects.map((project) => {
+      const current = String(state.project?.id) === String(project.id);
+      return `
+        <div class="project-row${current ? " current" : ""}" data-project-row="${esc(project.id)}"
+          data-project-id="${esc(project.id)}" data-status="${esc(project.status || "draft")}"
+          draggable="true" role="button" tabindex="0" title="${esc(`${project.name}\n${projectMeta(project)}\n拖动到文件夹可移动`)}">
+          <span class="project-row-dot"></span>
+          <span class="project-row-main">
+            <strong>${esc(project.name)}</strong>
+            <small>${esc(projectMeta(project))}</small>
+          </span>
+          <span class="project-row-badge">${project.demo ? "DEMO" : esc((project.mode || "GUIDED").toUpperCase())}</span>
+          <button class="project-row-more" type="button" data-project-menu="${esc(project.id)}"
+            aria-label="${esc(project.name)} 的项目菜单" title="重命名 / 移动 / 删除">⋯</button>
+        </div>`;
+    }).join("");
+    const emptyText = group.folder && state.foldersError
+      ? "文件夹接口未就绪"
+      : "拖项目到这里";
+    return `
+      <section class="pfolder${closed ? " closed" : " open"}" data-folder-group="${esc(group.key)}">
+        <button class="pfolder-head" type="button" data-folder-toggle="${esc(group.key)}"
+          data-folder-drop="${esc(group.id || "__unfiled__")}" title="${esc(group.folder ? `文件夹：${group.name}` : "未分组项目；拖到这里可移出文件夹")}">
+          <span class="pfolder-caret">▸</span>
+          <span class="pfolder-icon">${group.folder ? "▤" : "◇"}</span>
+          <span class="pfolder-name">${esc(group.name)}</span>
+          <span class="pfolder-count">${group.projects.length}</span>
+          <span class="pfolder-drop-hint">松开移动到此处</span>
+        </button>
+        <div class="pfolder-items">
+          ${rows || `<div class="pfolder-empty">${esc(emptyText)}</div>`}
+        </div>
+      </section>`;
+  }).join("");
+}
+
+function openProjectBoard() {
+  state.projectBoardOpen = true;
+  renderProjectBoard();
+  if (!state.foldersLoaded || state.foldersError) loadFolders({ quiet: true });
+  setTimeout(() => $("#projectBoardClose")?.focus(), 0);
+}
+
+function toggleFolder(key) {
+  if (state.folderClosed.has(key)) state.folderClosed.delete(key);
+  else state.folderClosed.add(key);
+  persistFolderClosed();
+  renderProjectBoard();
+}
+
+function closeProjectBoard() {
+  state.projectBoardOpen = false;
+  const board = $("#projectBoard");
+  if (board) board.hidden = true;
+  $("#projectSelect")?.setAttribute("aria-expanded", "false");
+  closeProjectContextMenu();
+}
+
+function toggleProjectBoard() {
+  if (state.projectBoardOpen) closeProjectBoard();
+  else openProjectBoard();
+}
+
+async function loadFolders({ quiet = false } = {}) {
+  try {
+    const data = await api("/api/folders");
+    state.folders = normalizeFolders(data);
+    state.foldersLoaded = true;
+    state.foldersError = "";
+  } catch (err) {
+    state.foldersLoaded = true;
+    state.foldersError = err.status === 404
+      ? "文件夹接口尚未就绪（GET /api/folders 返回 404）"
+      : `文件夹列表读取失败：${err.message}`;
+    if (!quiet) toast(state.foldersError, "warning", { summary: state.foldersError });
+  }
+  if (state.projectBoardOpen) renderProjectBoard();
+  return state.folders;
+}
+
+function openProjectContextMenu(id, event) {
+  const project = projectById(id);
+  if (!project) return;
+  state.contextProjectId = id;
+  const menu = $("#projectContextMenu");
+  if (!menu) return;
+  $("#projectContextTitle").textContent = project.name;
+  menu.hidden = false;
+  const point = event || {};
+  const rect = event?.currentTarget?.getBoundingClientRect?.();
+  let x = Number.isFinite(point.clientX) && point.clientX > 0 ? point.clientX : (rect?.left || 12);
+  let y = Number.isFinite(point.clientY) && point.clientY > 0 ? point.clientY : (rect?.bottom || 100);
+  menu.style.left = `${x}px`;
+  menu.style.top = `${y}px`;
+  requestAnimationFrame(() => {
+    const box = menu.getBoundingClientRect();
+    const maxX = window.innerWidth - box.width - 8;
+    const maxY = window.innerHeight - box.height - 8;
+    if (box.right > window.innerWidth - 8) menu.style.left = `${Math.max(8, maxX)}px`;
+    if (box.bottom > window.innerHeight - 8) menu.style.top = `${Math.max(8, maxY)}px`;
+  });
+}
+
+function closeProjectContextMenu() {
+  const menu = $("#projectContextMenu");
+  if (menu) menu.hidden = true;
+  state.contextProjectId = null;
+}
+
+function closeBlockingPanels() {
+  closeProjectContextMenu();
+  closeProjectBoard();
+}
+
+/* --- small modal helpers --------------------------------------------------- */
+
+function openPrompt({ title, eyebrow = "PROJECT", label = "名称", value = "", placeholder = "", hint = "", confirmLabel = "确定", onConfirm }) {
+  state.prompt = { onConfirm };
+  $("#promptEyebrow").textContent = eyebrow;
+  $("#promptTitle").textContent = title;
+  $("#promptLabel").firstChild.textContent = label;
+  const input = $("#promptInput");
+  input.value = value;
+  input.placeholder = placeholder;
+  $("#promptHint").textContent = hint;
+  $("#promptHint").hidden = !hint;
+  $("#promptError").hidden = true;
+  $("#promptError").textContent = "";
+  $("#promptConfirm").textContent = confirmLabel;
+  $("#promptConfirm").disabled = false;
+  $("#promptModal").hidden = false;
+  setTimeout(() => { input.focus(); input.select(); }, 0);
+}
+
+function closePrompt() {
+  state.prompt = null;
+  const modal = $("#promptModal");
+  if (modal) modal.hidden = true;
+}
+
+async function submitPrompt() {
+  if (!state.prompt) return;
+  const value = $("#promptInput").value.trim();
+  const error = $("#promptError");
+  if (!value) {
+    error.hidden = false;
+    error.textContent = "名称不能为空。";
+    return;
+  }
+  const button = $("#promptConfirm");
+  button.disabled = true;
+  error.hidden = true;
+  try {
+    const ok = await state.prompt.onConfirm(value);
+    if (ok !== false) closePrompt();
+  } catch (err) {
+    error.hidden = false;
+    error.textContent = err?.message || "操作失败";
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function openConfirm({ title, eyebrow = "CONFIRM", messageHtml = "", confirmLabel = "确认", onConfirm }) {
+  state.confirm = { onConfirm };
+  $("#confirmEyebrow").textContent = eyebrow;
+  $("#confirmTitle").textContent = title;
+  $("#confirmMessage").innerHTML = messageHtml;
+  $("#confirmError").hidden = true;
+  $("#confirmError").textContent = "";
+  $("#confirmOk").textContent = confirmLabel;
+  $("#confirmOk").disabled = false;
+  $("#confirmModal").hidden = false;
+  setTimeout(() => $("#confirmOk")?.focus(), 0);
+}
+
+function closeConfirm() {
+  state.confirm = null;
+  const modal = $("#confirmModal");
+  if (modal) modal.hidden = true;
+}
+
+async function submitConfirm() {
+  if (!state.confirm) return;
+  const button = $("#confirmOk");
+  const error = $("#confirmError");
+  button.disabled = true;
+  error.hidden = true;
+  try {
+    const ok = await state.confirm.onConfirm();
+    if (ok !== false) closeConfirm();
+  } catch (err) {
+    error.hidden = false;
+    error.textContent = err?.message || "操作失败";
+  } finally {
+    button.disabled = false;
+  }
+}
+
+/* --- project mutations ----------------------------------------------------- */
+
+async function renameProject(id, name) {
+  if (!name) throw new Error("名称不能为空。");
+  let res;
+  try {
+    res = await api(`/api/projects/${encodeURIComponent(id)}/rename`, {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    });
+  } catch (err) {
+    if (err.status === 422) {
+      // Some backends use new_name; retry once so the UI contract is forgiving.
+      res = await api(`/api/projects/${encodeURIComponent(id)}/rename`, {
+        method: "POST",
+        body: JSON.stringify({ new_name: name }),
+      });
+    } else {
+      toast(`重命名失败：${err.message}`, "danger", {
+        summary: `重命名失败：${err.message}`,
+        detail: err.data ? JSON.stringify(err.data, null, 2) : "",
+      });
+      throw err;
+    }
+  }
+  const updated = res.project || res;
+  const finalName = String(updated.name || name);
+  const project = projectById(id);
+  if (project) project.name = finalName;
+  if (String(state.project?.id) === String(id)) state.project.name = finalName;
+  renderTop();
+  renderProjectBoard();
+  toast(`项目已重命名为「${finalName}」`, "ok");
+  return true;
+}
+
+function promptRenameProject(id) {
+  const project = projectById(id);
+  if (!project) return;
+  closeProjectContextMenu();
+  openPrompt({
+    title: "重命名项目",
+    eyebrow: "RENAME PROJECT / 重命名",
+    label: "新的项目名",
+    value: project.name,
+    placeholder: "例如：桌面环境监测板",
+    hint: "调用 POST /api/projects/{id}/rename；失败会保留原名。",
+    confirmLabel: "保存名称",
+    onConfirm: (name) => renameProject(id, name),
+  });
+}
+
+async function createFolder(name) {
+  if (!name) throw new Error("文件夹名不能为空。");
+  let res;
+  try {
+    res = await api("/api/folders", { method: "POST", body: JSON.stringify({ name }) });
+  } catch (err) {
+    const message = err.status === 404
+      ? "新建文件夹接口尚未就绪（POST /api/folders 返回 404）"
+      : `新建文件夹失败：${err.message}`;
+    toast(message, "danger", {
+      summary: message,
+      detail: err.data ? JSON.stringify(err.data, null, 2) : "",
+    });
+    throw new Error(message);
+  }
+  const folder = res.folder || res;
+  const created = res.created !== false;
+  state.foldersLoaded = true;
+  state.foldersError = "";
+  if (Array.isArray(res.folders)) {
+    state.folders = normalizeFolders(res.folders);
+  } else if (folder && folder.id && !state.folders.some((item) => String(item.id) === String(folder.id))) {
+    state.folders.push({ id: String(folder.id), name: String(folder.name || name), parent_id: folder.parent_id || null });
+  } else {
+    await loadFolders({ quiet: true });
+  }
+  renderProjectBoard();
+  toast(created ? `文件夹「${folder?.name || name}」已创建` : `文件夹「${folder?.name || name}」已存在`, created ? "ok" : "info");
+  return true;
+}
+
+function promptCreateFolder() {
+  closeProjectContextMenu();
+  openPrompt({
+    title: "新建文件夹",
+    eyebrow: "NEW FOLDER / 新建文件夹",
+    label: "文件夹名",
+    value: "",
+    placeholder: "例如：比赛项目 / 归档",
+    hint: "调用 POST /api/folders。文件夹接口未就绪时会明确报错，不会只在本地假装创建。",
+    confirmLabel: "创建文件夹",
+    onConfirm: (name) => createFolder(name),
+  });
+}
+
+function renderMoveList() {
+  const list = $("#moveList");
+  if (!list) return;
+  const project = projectById(state.moveProjectId);
+  if (!project) {
+    list.innerHTML = `<div class="move-empty">项目不存在或已被删除。</div>`;
+    return;
+  }
+  const current = folderIdOf(project);
+  const options = [
+    { id: "", name: "未分组", icon: "◇", count: state.projects.filter((item) => !folderIdOf(item)).length },
+    ...state.folders.map((folder) => ({
+      id: String(folder.id),
+      name: folder.name,
+      icon: "▤",
+      count: state.projects.filter((item) => folderIdOf(item) === String(folder.id)).length,
+    })),
+  ];
+  list.innerHTML = options.map((option) => {
+    const active = String(current) === String(option.id);
+    return `
+      <button class="move-option${active ? " current" : ""}" type="button"
+        data-move-to="${esc(option.id)}"${active ? " disabled" : ""}>
+        <span class="move-icon">${option.icon}</span>
+        <span class="move-name">${esc(option.name)}</span>
+        <span class="move-count">${active ? "当前位置" : `${option.count} 个项目`}</span>
+      </button>`;
+  }).join("");
+  const error = $("#moveError");
+  if (state.foldersError) {
+    error.hidden = false;
+    error.textContent = state.foldersError;
+  } else {
+    error.hidden = true;
+    error.textContent = "";
+  }
+}
+
+function openMoveModal(id) {
+  const project = projectById(id);
+  if (!project) return;
+  closeProjectContextMenu();
+  state.moveProjectId = id;
+  $("#moveTitle").textContent = `移动「${project.name}」`;
+  renderMoveList();
+  $("#moveModal").hidden = false;
+}
+
+function closeMoveModal() {
+  state.moveProjectId = null;
+  const modal = $("#moveModal");
+  if (modal) modal.hidden = true;
+}
+
+function closeModal(id) {
+  const modal = id ? $(`#${id}`) : null;
+  if (modal) modal.hidden = true;
+  if (id === "promptModal") state.prompt = null;
+  if (id === "confirmModal") state.confirm = null;
+  if (id === "moveModal") state.moveProjectId = null;
+  renderMcuActions();
+}
+
+async function moveProject(id, folderId) {
+  const project = projectById(id);
+  if (!project) throw new Error("项目不存在。");
+  const previous = folderIdOf(project);
+  const next = folderId ? String(folderId) : "";
+  if (previous === next) {
+    closeMoveModal();
+    return true;
+  }
+  project.folder_id = next || null;
+  renderProjectBoard();
+  try {
+    const res = await api(`/api/projects/${encodeURIComponent(id)}/move`, {
+      method: "POST",
+      body: JSON.stringify({ folder_id: next || null }),
+    });
+    const updated = res.project || res;
+    if (updated && Object.prototype.hasOwnProperty.call(updated, "folder_id")) {
+      project.folder_id = updated.folder_id || null;
+    } else {
+      project.folder_id = next || null;
+    }
+    renderProjectBoard();
+    toast(`已移动「${project.name}」到${folderLabel(next)}`, "ok");
+    closeMoveModal();
+    return true;
+  } catch (err) {
+    // Roll back the optimistic row move; nothing is faked on failure.
+    project.folder_id = previous || null;
+    renderProjectBoard();
+    toast(`移动失败：${err.message}`, "danger", {
+      summary: `移动「${project.name}」失败：${err.message}`,
+      detail: [
+        `目标：${folderLabel(next)}`,
+        `POST /api/projects/{id}/move`,
+        err.data ? JSON.stringify(err.data, null, 2) : "",
+      ].filter(Boolean).join("\n"),
+    });
+    throw err;
+  }
+}
+
+async function deleteProject(id) {
+  const project = projectById(id);
+  if (!project) throw new Error("项目不存在。");
+  try {
+    await api(`/api/projects/${encodeURIComponent(id)}`, { method: "DELETE" });
+  } catch (err) {
+    toast(`删除失败：${err.message}`, "danger", {
+      summary: `删除「${project.name}」失败：${err.message}`,
+      detail: err.data ? JSON.stringify(err.data, null, 2) : "",
+    });
+    throw err;
+  }
+  const wasCurrent = String(state.project?.id) === String(id);
+  state.projects = state.projects.filter((item) => String(item.id) !== String(id));
+  if (wasCurrent) {
+    cancelStream("项目已删除");
+    stopPolling();
+    state.project = null;
+    state.stageId = null;
+    state.artifactId = null;
+    state.gateNotice = null;
+    state.agentView = null;
+    state.mcuSelection = null;
+    $("#mcuModal").hidden = true;
+    renderAll();
+    const next = state.projects.find((item) => item.id) || null;
+    if (next) await selectProject(next.id, { clearNotices: true });
+    else toast("项目已删除；当前没有项目了", "info");
+  } else {
+    renderProjectBoard();
+  }
+  refreshProjects().then(() => renderProjectBoard()).catch(() => {});
+  toast(`已删除项目「${project.name}」`, "ok");
+  return true;
+}
+
+function promptDeleteProject(id) {
+  const project = projectById(id);
+  if (!project) return;
+  closeProjectContextMenu();
+  openConfirm({
+    title: "删除项目",
+    eyebrow: "DELETE PROJECT / 删除项目",
+    messageHtml: `确定删除项目 <b>${esc(project.name)}</b> 吗？<br><span class="danger">项目会从列表和存储中移除，此操作不可撤销。</span>`,
+    confirmLabel: "确认删除",
+    onConfirm: () => deleteProject(id),
+  });
+}
+
+function handleProjectMenuAction(action) {
+  const id = state.contextProjectId;
+  if (!id) return;
+  if (action === "rename") promptRenameProject(id);
+  else if (action === "move") openMoveModal(id);
+  else if (action === "delete") promptDeleteProject(id);
 }
 
 async function createProject() {
@@ -1502,7 +2230,10 @@ async function createProject() {
     const project = await api("/api/projects", { method: "POST", body: JSON.stringify({ name, mode, description }) });
     $("#projectModal").hidden = true;
     await refreshProjects();
-    state.projects.unshift({ id: project.id, name: project.name, mode: project.mode, status: project.status, current_stage: project.current_stage });
+    if (!projectById(project.id)) {
+      state.projects.unshift({ id: project.id, name: project.name, mode: project.mode, status: project.status, current_stage: project.current_stage });
+    }
+    closeBlockingPanels();
     await selectProject(project.id);
     toast("项目已创建，开始生成到原理图", "ok");
     await runProject();
@@ -1686,23 +2417,457 @@ function stopPolling() {
   state.pollTimer = null;
 }
 
-async function sendMessage(text) {
-  if (!state.project || state.busy) return;
-  const content = String(text || "").trim();
-  if (!content) return;
-  state.busy = true;
+/* --- streaming chat (POST /api/projects/{id}/message/stream, SSE) ----------
+   The optimistic user bubble and an empty assistant bubble are inserted before
+   the request resolves. Tokens are appended as events arrive. If the endpoint
+   is missing or answers with something that is not SSE, the placeholders are
+   removed and an explicit error is shown: no fake one-shot "stream" is ever
+   rendered. */
+
+const STREAM_PHASES = {
+  planning: "规划中…",
+  plan: "规划中…",
+  reason: "思考中…",
+  reasoning: "思考中…",
+  thinking: "思考中…",
+  library: "查库中…",
+  lookup: "查库中…",
+  search: "查库中…",
+  sourcing: "查库中…",
+  drawing: "画图中…",
+  draw: "画图中…",
+  schematic: "画图中…",
+  erc: "ERC 检查中…",
+  drc: "DRC 检查中…",
+  pcb: "PCB 布局中…",
+  layout: "PCB 布局中…",
+  routing: "布线中…",
+  fab: "制造包生成中…",
+  done: "完成",
+  error: "出错",
+};
+
+/* Backend status events carry a stage id (intake/mcu/io/power/sourcing/
+   schematic/pcb/fab/bringup, plus plan/erc during agent work). Show the
+   human phase, not the raw "running" status string. */
+const STREAM_STAGE_TEXT = {
+  intake: "需求",
+  mcu: "主控",
+  io: "IO 规划",
+  power: "电源",
+  sourcing: "查库",
+  schematic: "画图",
+  pcb: "PCB 布局",
+  fab: "制造包",
+  bringup: "上电测试",
+  plan: "规划",
+  planning: "规划",
+  erc: "ERC 检查",
+  drc: "DRC 检查",
+  library: "查库",
+};
+
+function streamStatusLabel(data) {
+  if (typeof data === "string") {
+    const raw = data.trim();
+    const key = raw.toLowerCase();
+    return {
+      text: STREAM_PHASES[key] || STREAM_STAGE_TEXT[key] || (raw ? `${raw}${/[。…]$/.test(raw) ? "" : "…"}` : "处理中…"),
+      phase: key ? key.toUpperCase() : "",
+      detail: "",
+    };
+  }
+  if (!data || typeof data !== "object") return { text: "处理中…", phase: "", detail: "" };
+  const stageKey = String(data.stage || data.phase || "").toLowerCase();
+  const statusKey = String(data.status || "").toLowerCase();
+  const stageText = STREAM_STAGE_TEXT[stageKey];
+  const detail = String(data.detail || data.message || "");
+  let raw = "";
+  if (statusKey === "error") raw = "出错";
+  else raw = String(data.label || "").trim()
+    || stageText
+    || String(data.stage_title || "").trim()
+    || detail
+    || String(data.status || "").trim();
+  const key = raw.toLowerCase();
+  let text = STREAM_PHASES[key] || STREAM_STAGE_TEXT[key];
+  if (!text && raw) text = `${raw}${/[。…]$/.test(raw) ? "" : "…"}`;
+  if (!text) text = "处理中…";
+  const phase = String(data.phase || data.stage || data.code || "").toUpperCase();
+  return { text, phase, detail };
+}
+
+function streamPayloadText(data) {
+  if (typeof data === "string") return data;
+  if (!data || typeof data !== "object") return "";
+  const value = data.text ?? data.delta ?? data.token ?? data.content ?? data.chunk ?? "";
+  return value == null ? "" : String(value);
+}
+
+/* Main-conversation streaming only. Subagent/tool messages stay in the
+   collapsible subagent strip, exactly like the post-run project view; their
+   work is represented live by the status phase instead of being mixed into the
+   main assistant bubble. */
+function streamAgentIsMain(agent) {
+  if (!agent || typeof agent !== "object") return true;
+  const role = String(agent.role || "").toLowerCase();
+  const id = String(agent.id || "").toLowerCase();
+  if (role) return role === "main";
+  return !id || id === "main";
+}
+
+function streamErrorMessage(data) {
+  if (typeof data === "string") return data;
+  if (!data || typeof data !== "object") return "流式回复失败";
+  return String(data.message || data.error || data.detail || data.text || JSON.stringify(data));
+}
+
+function parseSseData(raw) {
+  const text = String(raw ?? "").trim();
+  if (!text) return "";
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+async function readSse(response, onEvent) {
+  if (!response.body) throw new Error("流式响应没有可读 body");
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const dispatch = (block) => {
+    let event = "message";
+    const dataLines = [];
+    for (const line of block.split(/\r?\n/)) {
+      if (!line || line.startsWith(":")) continue;
+      if (line.startsWith("event:")) event = line.slice(6).trim() || "message";
+      else if (line.startsWith("data:")) dataLines.push(line.slice(5).replace(/^ /, ""));
+    }
+    if (!dataLines.length) return;
+    onEvent(event, parseSseData(dataLines.join("\n")));
+  };
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let match = buffer.match(/\r?\n\r?\n/);
+    while (match) {
+      dispatch(buffer.slice(0, match.index));
+      buffer = buffer.slice(match.index + match[0].length);
+      match = buffer.match(/\r?\n\r?\n/);
+    }
+  }
+  buffer += decoder.decode();
+  if (buffer.trim()) dispatch(buffer);
+}
+
+function setComposerBusy(busy, label = "发送") {
+  state.busy = busy;
+  const composer = $("#composer");
+  if (composer) composer.classList.toggle("busy", busy);
+  const button = $("#sendBtn");
+  if (button) {
+    button.disabled = busy;
+    button.textContent = busy ? label : "发送";
+  }
+  const input = $("#messageInput");
+  if (input) input.disabled = busy;
+}
+
+function cancelStream(reason = "", { silent = false } = {}) {
+  const stream = state.stream;
+  if (!stream) return;
+  stream.aborted = true;
+  try {
+    stream.controller?.abort();
+  } catch {
+    /* already aborted */
+  }
+  state.stream = null;
+  setComposerBusy(false);
+  if (reason && !silent && state.project) toast(reason, "info", { ttl: 2200 });
+}
+
+function handleStreamEvent(event, data) {
+  const stream = state.stream;
+  if (!stream) return;
+  stream.received += 1;
+  const name = String(event || "message").toLowerCase();
+
+  if (name === "status" || name === "phase" || name === "progress" || name === "stage") {
+    const view = streamStatusLabel(data);
+    stream.statusText = view.text;
+    stream.statusPhase = view.phase;
+    stream.statusDetail = view.detail || "";
+    updateStreamDom();
+    return;
+  }
+  if (name === "token" || name === "delta" || name === "chunk") {
+    if (data && typeof data === "object" && data.agent && !streamAgentIsMain(data.agent)) {
+      // Keep subagent tokens out of the main conversation; the status line
+      // already reports the stage, and the full text arrives in the collapsed
+      // subagent strip after the run refreshes the project.
+      return;
+    }
+    const delta = streamPayloadText(data);
+    if (delta) {
+      stream.assistantText += delta;
+      updateStreamDom();
+    }
+    return;
+  }
+  if (name === "message") {
+    // Backend contract: data = {type, message:{role, content, provider, ...}, stage}.
+    const message = data && typeof data === "object" && data.message && typeof data.message === "object"
+      ? data.message
+      : (data && typeof data === "object" ? data : { content: streamPayloadText(data) });
+    const role = String(message.role || message.agent?.role || "assistant").toLowerCase();
+    if (role === "user") return;
+    if (message.agent && !streamAgentIsMain(message.agent)) return;
+    const full = message.content ?? message.text ?? message.reply ?? "";
+    if (full != null && String(full) !== "") {
+      // A message event is an authoritative snapshot, so a final full message
+      // replaces the token-built text instead of duplicating it.
+      stream.assistantText = String(full);
+      updateStreamDom();
+    }
+    if (message.error) {
+      stream.error = `模型返回错误：${message.error}`;
+      stream.active = false;
+      updateStreamDom();
+    }
+    if (data && typeof data === "object" && data.stage) {
+      const view = streamStatusLabel({ stage: data.stage, status: "running" });
+      stream.statusText = view.text;
+      stream.statusPhase = view.phase;
+      stream.statusDetail = view.detail || "";
+      updateStreamDom();
+    }
+    return;
+  }
+  if (name === "artifact") {
+    const label = data?.artifact?.name || data?.name || data?.title || data?.artifact_id || "新产物";
+    stream.statusText = "产物已更新…";
+    stream.statusPhase = "ARTIFACT";
+    updateStreamDom();
+    toast(`流式产物：${label}`, "info", {
+      key: `stream-artifact:${stream.projectId}`,
+      summary: `收到新产物：${label}`,
+      ttl: 3200,
+    });
+    return;
+  }
+  if (name === "done") {
+    stream.done = true;
+    stream.active = false;
+    stream.statusText = "完成";
+    stream.statusPhase = "DONE";
+    // done.project is only a summary in the real backend; finishStream always
+    // re-fetches the full project before rendering.
+    if (data && typeof data === "object" && data.project) stream.finalSummary = data.project;
+    updateStreamDom();
+    return;
+  }
+  if (name === "error") {
+    const message = streamErrorMessage(data);
+    stream.error = `流式回复失败：${message}`;
+    stream.active = false;
+    updateStreamDom();
+    toast(stream.error, "danger", {
+      summary: stream.error,
+      detail: [
+        "SSE event: error",
+        typeof data === "object" ? JSON.stringify(data, null, 2) : String(data || ""),
+      ].join("\n"),
+    });
+    return;
+  }
+  // Unknown event names with a text payload are ignored on purpose: silently
+  // appending arbitrary data would fake stream semantics the backend did not
+  // declare.
+}
+
+async function finishStream() {
+  const stream = state.stream;
+  if (!stream) return;
+  const projectId = stream.projectId;
+  // The real backend's done event carries only a summary, so always re-read the
+  // full project (messages, stages, artifacts, gates) before rendering.
+  let project = null;
+  try {
+    project = await api(`/api/projects/${encodeURIComponent(projectId)}`);
+  } catch (err) {
+    stream.active = false;
+    stream.error = `回复已完成，但刷新项目失败：${err.message}`;
+    updateStreamDom();
+    toast(stream.error, "danger", {
+      summary: stream.error,
+      detail: "done 事件已收到，但 GET /api/projects/{id} 失败；不会用 done 的摘要覆盖完整项目。",
+    });
+    setComposerBusy(false);
+    return;
+  }
+  state.stream = null;
+  setComposerBusy(false);
+  if (state.project && String(state.project.id) === String(projectId)) {
+    state.project = project;
+    renderAll();
+    if (project.running) startPolling();
+    else stopPolling();
+  }
+  refreshProjects().then(() => renderProjectBoard()).catch(() => {});
+  toast("流式回复完成，项目已刷新", "ok", { ttl: 2600 });
+}
+
+function showStreamUnavailable(err, content, { partial = false } = {}) {
+  const endpoint = state.project
+    ? `/api/projects/${encodeURIComponent(state.project.id)}/message/stream`
+    : "/api/projects/{id}/message/stream";
+  const detail = [
+    `接口：POST ${endpoint}`,
+    err.status ? `HTTP 状态：${err.status}` : "",
+    err.body ? `响应片段：${String(err.body).slice(0, 500)}` : "",
+    partial ? "已保留收到的不完整内容。" : "已移除空的用户/助手气泡，输入内容已放回输入框。",
+    "不会一次性 dump 假流式输出；可改用普通 POST /message 接口重试。",
+  ].filter(Boolean).join("\n");
+  toast(`流式接口不可用：${err.message}`, "danger", {
+    summary: `流式接口不可用：${err.message}`,
+    detail,
+    action: partial ? null : {
+      label: "改用普通发送",
+      run: () => sendMessageNonStream(content),
+    },
+  });
+}
+
+async function sendMessageNonStream(content) {
+  if (!state.project) return;
+  if (state.busy) { toast("正在发送，请稍候", "warning"); return; }
+  const projectId = state.project.id;
+  setComposerBusy(true, "发送中…");
   $("#messageInput").value = "";
   try {
-    state.project = await api(`/api/projects/${encodeURIComponent(state.project.id)}/message`, {
+    const project = await api(`/api/projects/${encodeURIComponent(projectId)}/message`, {
       method: "POST",
       body: JSON.stringify({ text: content }),
     });
+    if (String(state.project?.id) !== String(projectId)) return;
+    state.stream = null;
+    state.project = project;
     renderAll();
-    if (state.project.running) startPolling();
+    if (project.running) startPolling();
+    toast("已通过普通接口发送（非流式）", "info", { ttl: 2600 });
   } catch (err) {
-    toast(`发送失败：${err.message}`, "danger");
+    $("#messageInput").value = content;
+    toast(`发送失败：${err.message}`, "danger", {
+      summary: `发送失败：${err.message}`,
+      detail: err.data ? JSON.stringify(err.data, null, 2) : "",
+    });
   } finally {
-    state.busy = false;
+    setComposerBusy(false);
+  }
+}
+
+async function sendMessage(text) {
+  if (!state.project) return;
+  const content = String(text || "").trim();
+  if (!content) return;
+  if (state.busy || state.stream?.active) {
+    toast("上一条回复还在流式输出中，请稍候", "warning");
+    return;
+  }
+  const projectId = String(state.project.id);
+  // A running project's poll loop would re-render the chat log and fight the
+  // token appends; stop it while this stream owns the bubble.
+  stopPolling();
+  const controller = new AbortController();
+  state.stream = {
+    projectId,
+    userText: content,
+    assistantText: "",
+    statusText: "规划中…",
+    statusPhase: "PLAN",
+    active: true,
+    error: "",
+    received: 0,
+    done: false,
+    aborted: false,
+    controller,
+  };
+  $("#messageInput").value = "";
+  setComposerBusy(true, "发送中…");
+  renderChat();
+  try {
+    const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/message/stream`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+      },
+      body: JSON.stringify({ text: content }),
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      const body = await response.text().catch(() => "");
+      const error = new Error(`HTTP ${response.status}${body ? ` · ${body.replace(/\s+/g, " ").slice(0, 160)}` : ""}`);
+      error.status = response.status;
+      error.body = body;
+      throw error;
+    }
+    const contentType = String(response.headers.get("content-type") || "").toLowerCase();
+    if (!contentType.includes("text/event-stream")) {
+      const body = await response.text().catch(() => "");
+      const error = new Error(`流式接口返回非 SSE（Content-Type: ${contentType || "缺失"}）`);
+      error.body = body;
+      throw error;
+    }
+    await readSse(response, handleStreamEvent);
+    if (!state.stream || state.stream.aborted) return;
+    if (state.stream.error) {
+      // error event already rendered red; keep the partial bubble.
+      setComposerBusy(false);
+      return;
+    }
+    if (!state.stream.done) {
+      const stream = state.stream;
+      stream.active = false;
+      stream.error = "流式连接在收到 done 事件前结束；这可能是后端中断，已保留已收到的内容。";
+      updateStreamDom();
+      toast("流式回复中断：未收到 done 事件", "danger", {
+        summary: "流式回复中断：未收到 done 事件",
+        detail: [
+          `接口：POST /api/projects/${encodeURIComponent(projectId)}/message/stream`,
+          `已收到 ${stream.received} 个 SSE 事件`,
+          `已收到 ${stream.assistantText.length} 个字符`,
+          "不会把不完整内容伪装成完整回复；项目未刷新。",
+        ].join("\n"),
+      });
+      setComposerBusy(false);
+      return;
+    }
+    await finishStream();
+  } catch (err) {
+    if (state.stream?.aborted || err?.name === "AbortError") return;
+    const stream = state.stream;
+    if (!stream) return;
+    const partial = !!stream.assistantText || stream.received > 0;
+    if (!partial) {
+      state.stream = null;
+      $("#messageInput").value = content;
+      renderChat();
+      setComposerBusy(false);
+      showStreamUnavailable(err, content, { partial: false });
+    } else {
+      stream.active = false;
+      stream.error = `流式回复中断：${err.message}`;
+      updateStreamDom();
+      setComposerBusy(false);
+      showStreamUnavailable(err, content, { partial: true });
+    }
+  } finally {
+    if (!state.stream || !state.stream.active) setComposerBusy(false);
   }
 }
 
@@ -1821,6 +2986,91 @@ async function saveSettings(clear = false) {
   }
 }
 
+function clearDragStyles() {
+  document.body.classList.remove("dragging-project");
+  $$(".pfolder-head.drop-active").forEach((el) => el.classList.remove("drop-active"));
+  $$(".project-row.dragging").forEach((el) => el.classList.remove("dragging"));
+  state.dragProjectId = null;
+}
+
+function bindProjectBoardDnD() {
+  const body = $("#projectBoardBody");
+  if (!body || body.dataset.bound === "1") return;
+  body.dataset.bound = "1";
+
+  body.addEventListener("click", (e) => {
+    const more = e.target.closest("[data-project-menu]");
+    if (more) {
+      e.stopPropagation();
+      const rect = more.getBoundingClientRect();
+      openProjectContextMenu(more.dataset.projectMenu, { clientX: rect.left, clientY: rect.bottom + 3 });
+      return;
+    }
+    const folder = e.target.closest("[data-folder-toggle]");
+    if (folder) {
+      toggleFolder(folder.dataset.folderToggle);
+      return;
+    }
+    const row = e.target.closest("[data-project-row]");
+    if (row) selectProject(row.dataset.projectRow);
+  });
+
+  body.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const row = e.target.closest("[data-project-row]");
+    if (!row) return;
+    e.preventDefault();
+    selectProject(row.dataset.projectRow);
+  });
+
+  body.addEventListener("contextmenu", (e) => {
+    const row = e.target.closest("[data-project-row]");
+    if (!row) return;
+    e.preventDefault();
+    openProjectContextMenu(row.dataset.projectId, e);
+  });
+
+  body.addEventListener("dragstart", (e) => {
+    const row = e.target.closest("[data-project-row]");
+    if (!row) return;
+    state.dragProjectId = row.dataset.projectId;
+    row.classList.add("dragging");
+    document.body.classList.add("dragging-project");
+    try {
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("text/plain", row.dataset.projectId);
+    } catch { /* dataTransfer may be unavailable in synthetic drags */ }
+  });
+
+  body.addEventListener("dragend", clearDragStyles);
+
+  body.addEventListener("dragover", (e) => {
+    const head = e.target.closest("[data-folder-drop]");
+    if (!head) return;
+    e.preventDefault();
+    try { e.dataTransfer.dropEffect = "move"; } catch { /* noop */ }
+    if (state.dragProjectId) head.classList.add("drop-active");
+  });
+
+  body.addEventListener("dragleave", (e) => {
+    const head = e.target.closest("[data-folder-drop]");
+    if (!head) return;
+    if (!e.relatedTarget || !head.contains(e.relatedTarget)) head.classList.remove("drop-active");
+  });
+
+  body.addEventListener("drop", (e) => {
+    const head = e.target.closest("[data-folder-drop]");
+    if (!head) return;
+    e.preventDefault();
+    let id = state.dragProjectId;
+    try { id = e.dataTransfer.getData("text/plain") || id; } catch { /* noop */ }
+    const value = head.dataset.folderDrop;
+    const folderId = value === "__unfiled__" ? "" : value;
+    clearDragStyles();
+    if (id) moveProject(id, folderId).catch(() => {});
+  });
+}
+
 function bind() {
   $("#newProjectBtn").addEventListener("click", () => {
     $("#newName").value = "";
@@ -1874,25 +3124,71 @@ function bind() {
     if (pop && !pop.hidden && !e.target.closest("#permissionPopover") && !e.target.closest("#permissionBtn")) {
       pop.hidden = true;
     }
+    if (state.projectBoardOpen && !e.target.closest(".project-switcher")
+      && !e.target.closest(".modal-backdrop") && !e.target.closest("#projectContextMenu")) {
+      closeProjectBoard();
+    }
+    if (!$("#projectContextMenu").hidden && !e.target.closest("#projectContextMenu") && !e.target.closest("[data-project-menu]")) {
+      closeProjectContextMenu();
+    }
   });
   $("#createProjectBtn").addEventListener("click", createProject);
   $("#saveSettingsBtn").addEventListener("click", () => saveSettings(false));
   $("#clearKeyBtn").addEventListener("click", () => saveSettings(true));
-  $("#projectSelect").addEventListener("change", (e) => selectProject(e.target.value));
+  $("#themeToggle").addEventListener("click", toggleTheme);
+  $("#projectSelect").addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleProjectBoard();
+  });
+  $("#projectBoardClose").addEventListener("click", closeProjectBoard);
+  $("#newFolderBtn").addEventListener("click", promptCreateFolder);
+  $("#projectBoardNewBtn").addEventListener("click", () => {
+    closeProjectBoard();
+    $("#newName").value = "";
+    $("#newDescription").value = "";
+    $("#newMode").value = "beginner";
+    $("#projectModal").hidden = false;
+  });
+  $("#projectBoardRefresh").addEventListener("click", async () => {
+    try {
+      await refreshProjects();
+      await loadFolders({ quiet: true });
+      renderProjectBoard();
+      toast("项目库已刷新", "ok", { ttl: 2200 });
+    } catch (err) {
+      toast(`刷新项目库失败：${err.message}`, "danger");
+    }
+  });
+  $("#promptConfirm").addEventListener("click", submitPrompt);
+  $("#promptInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      submitPrompt();
+    }
+  });
+  $("#confirmOk").addEventListener("click", submitConfirm);
+  $$("[data-project-action]").forEach((el) => el.addEventListener("click", () => {
+    handleProjectMenuAction(el.dataset.projectAction);
+  }));
+  $("#moveList").addEventListener("click", (e) => {
+    const option = e.target.closest("[data-move-to]");
+    if (!option || option.disabled) return;
+    const id = state.moveProjectId;
+    const to = option.dataset.moveTo;
+    if (!id) return;
+    moveProject(id, to).catch(() => {});
+  });
+  bindProjectBoardDnD();
   $("#composer").addEventListener("submit", (e) => {
     e.preventDefault();
     sendMessage($("#messageInput").value);
   });
   $$("#quickChips button").forEach((el) => el.addEventListener("click", () => sendMessage(el.dataset.say)));
   $$("[data-close]").forEach((el) => el.addEventListener("click", () => {
-    $(`#${el.dataset.close}`).hidden = true;
-    renderMcuActions();
+    closeModal(el.dataset.close);
   }));
   $$(".modal-backdrop").forEach((el) => el.addEventListener("click", (e) => {
-    if (e.target === el) {
-      el.hidden = true;
-      renderMcuActions();
-    }
+    if (e.target === el) closeModal(el.id);
   }));
   $$(".sample").forEach((el) => el.addEventListener("click", () => {
     if (el.dataset.sample === "stm32") {
@@ -1921,7 +3217,9 @@ function bind() {
   });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      $$(".modal-backdrop").forEach((el) => { el.hidden = true; });
+      $$(".modal-backdrop").forEach((el) => { if (!el.hidden) closeModal(el.id); });
+      closeProjectContextMenu();
+      if (state.projectBoardOpen) closeProjectBoard();
       state.noticeDetailKey = null;
       renderNoticeDetail();
       renderMcuActions();
@@ -1930,10 +3228,11 @@ function bind() {
 }
 
 async function init() {
+  applyTheme(themeName(), { persist: false });
   applyRailCollapsed(railCollapsed(), { persist: false });
   bind();
   try {
-    const [health, settings, projects, edaStatus] = await Promise.all([
+    const [health, settings, projectsData, edaStatus] = await Promise.all([
       api("/api/health"),
       api("/api/settings"),
       api("/api/projects"),
@@ -1941,12 +3240,20 @@ async function init() {
     ]);
     state.health = health;
     state.settings = settings;
-    state.projects = projects;
+    const normalized = normalizeProjectList(projectsData);
+    state.projects = normalized.projects;
+    if (normalized.folders) {
+      state.folders = normalizeFolders(normalized.folders);
+      state.foldersLoaded = true;
+      state.foldersError = "";
+    }
     if (edaStatus) state.edaStatus = edaStatus;
     renderTop();
     renderNotice();
-    if (projects.length) {
-      await selectProject(projects[0].id, { clearNotices: false });
+    await loadFolders({ quiet: true });
+    renderProjectBoard();
+    if (state.projects.length) {
+      await selectProject(state.projects[0].id, { clearNotices: false });
     } else {
       $("#projectModal").hidden = false;
     }
@@ -1962,6 +3269,9 @@ async function init() {
     if (!document.hidden) refreshEdaStatus(false);
   });
   window.addEventListener("focus", () => refreshEdaStatus(false));
+  window.addEventListener("beforeunload", () => {
+    try { state.stream?.controller?.abort(); } catch { /* noop */ }
+  });
 }
 
 init();
