@@ -115,6 +115,42 @@ const imported = await eda.pcb_Document.importChanges(SCH_UUID, true);
 const outline = eda.pcb_MathPolygon.createPolygon(['R', 0, 0, WIDTH, HEIGHT, 0, 0]);
 await eda.pcb_PrimitivePolyline.create('', 11, outline, 10, false);
 const layout = await eda.pcb_Document.autoLayout();
+// Replace library through-hole test points with 1.0mm single-side SMD test
+// pads.  They are placed in one row with a top-silkscreen label; their nets are
+// taken from the original footprint pads before the component is removed.
+const tpComponents = (await eda.pcb_PrimitiveComponent.getAll()).filter(c => String(c.getState_Designator() || '').toUpperCase().startsWith('TP'));
+const testpoints = [];
+for (const c of tpComponents) {
+  const ref = String(c.getState_Designator() || '');
+  const pads = c.getState_Pads() || [];
+  const net = pads.map(p => String(p.getState_Net ? p.getState_Net() : (p.net || ''))).find(Boolean) || '';
+  if (!net) continue;
+  testpoints.push({ref, net, component: c, pads});
+}
+testpoints.sort((a,b)=>a.ref.localeCompare(b.ref, undefined, {numeric:true}));
+const tpPitch = 130, tpX0 = 260, tpY = -120;
+for (let i=0;i<testpoints.length;i++) {
+  const tp = testpoints[i];
+  const x = tpX0 + i * tpPitch;
+  try {
+    // Keep the netlist component, but turn its one footprint pad into a 1.0mm
+    // SMD test pad.  Deleting the component would make the PCB netlist differ
+    // from the schematic (DRC Import Changes error).
+    const c = tp.component;
+    c.setState_X(x); c.setState_Y(tpY);
+    for (const pad of tp.pads) {
+      if (pad.setState_Layer) pad.setState_Layer(1);
+      if (pad.setState_Pad) pad.setState_Pad(['ELLIPSE', 39.37, 39.37]);
+      if (pad.setState_Hole) pad.setState_Hole(null);
+      if (pad.setState_Metallization) pad.setState_Metallization(false);
+      if (pad.setState_PadType) pad.setState_PadType(1);
+      if (pad.setState_X) pad.setState_X(x);
+      if (pad.setState_Y) pad.setState_Y(tpY);
+    }
+    await eda.pcb_PrimitiveString.create(3, x, tpY + 70, tp.ref + ' ' + tp.net, 'default', 28, 5, 3, 0, false, 0, false, false);
+  } catch (e) {}
+}
+await eda.pcb_Document.save();
 const nets = await eda.pcb_Net.getAllNetsName();
 const classes = (nets || []).map((n, i) => ({name: 'N' + i, nets: [n], width: 10, priority: 0}));
 const job = await eda.pcb_Document.startAutoRouting({
@@ -134,6 +170,39 @@ for (let i=0;i<180;i++) {
   if (jobStatus && ['completed','failed','cancelled'].includes(jobStatus.state)) break;
 }
 await eda.pcb_Document.save();
+// Teardrops before copper pours: small solid copper fills at track/pad
+// junctions, same net and same layer as the track.  This is the copper
+// transition that prevents a hairline track-to-pad joint.
+let teardrops = 0;
+try {
+  const pads = [];
+  for (const c of (await eda.pcb_PrimitiveComponent.getAll()) || []) {
+    let plist = [];
+    try { plist = await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(c.getState_PrimitiveId()); } catch (e) { plist = c.getState_Pads() || []; }
+    for (const p of (plist || [])) {
+      const px = Number(p.getState_X ? p.getState_X() : p.x);
+      const py = Number(p.getState_Y ? p.getState_Y() : p.y);
+      const pn = String(p.getState_Net ? p.getState_Net() : (p.net || ''));
+      if (Number.isFinite(px) && Number.isFinite(py) && pn) pads.push({x:px,y:py,net:pn});
+    }
+  }
+  const seen = new Set();
+  for (const l of (await eda.pcb_PrimitiveLine.getAll()) || []) {
+    if (teardrops >= 80) break;
+    const net = String(l.getState_Net() || '');
+    if (!net) continue;
+    for (const [x,y] of [[l.getState_StartX(),l.getState_StartY()],[l.getState_EndX(),l.getState_EndY()]]) {
+      const hit = pads.find(p => p.net === net && Math.abs(p.x-x) < 8 && Math.abs(p.y-y) < 8);
+      if (!hit) continue;
+      const key = net + '|' + Math.round(x) + '|' + Math.round(y);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const poly = eda.pcb_MathPolygon.createPolygon(['R', x-18, y-18, 36, 36, 0, 0]);
+      await eda.pcb_PrimitiveFill.create(Number(l.getState_Layer()) || 1, poly, net, 0, 4, false);
+      teardrops += 1;
+    }
+  }
+} catch (e) {}
 const routeDrc = await eda.pcb_Drc.checkDetailed();
 const top = eda.pcb_MathPolygon.createPolygon(['R', 0, 0, WIDTH, HEIGHT, 0, 0]);
 const bottom = eda.pcb_MathPolygon.createPolygon(['R', 0, 0, WIDTH, HEIGHT, 0, 0]);
@@ -191,7 +260,7 @@ return {
   pcb_uuid: pcbUuid, imported, layout, route_job: job.jobId, route_status: jobStatus,
   route_drc: routeDrc, final_drc: finalDrc,
   components: (comps || []).length, tracks: (tracks || []).length,
-  vias: (vias || []).length, pours: (pours || []).length,
+  vias: (vias || []).length, pours: (pours || []).length, teardrops,
   positions, preview,
   pdf: pdf ? {name: pdf.name, size: pdf.size, type: pdf.type, error: pdf.error} : null,
   gerber: gerber ? {name: gerber.name, size: gerber.size, type: gerber.type, error: gerber.error} : null,
@@ -210,7 +279,7 @@ return {
     if not session:
         return {"ok": False, "error": "PCB_OPEN_FAILED", "detail": opened.get("error")}
     try:
-        result = _invoke(session, js, 300000)
+        result = _invoke(session, js, 600000)
     finally:
         _run(["session", "close", "--session", session, "--destroy"], 60)
     if not result.get("ok"):
@@ -235,6 +304,7 @@ return {
         "tracks": value.get("tracks", 0),
         "vias": value.get("vias", 0),
         "pours": value.get("pours", 0),
+        "teardrops": value.get("teardrops", 0),
         "route_status": value.get("route_status"),
         "pdf": str(pdf_path) if pdf_path.is_file() else "",
         "gerber": str(gerber_path) if gerber_path.is_file() else "",

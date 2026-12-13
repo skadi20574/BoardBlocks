@@ -365,6 +365,12 @@
     </div>
     <p class="hint">用自然语言描述尺寸、圆角、M3 孔和接口方向。解析后先预览，确认前不会生成 PCB。</p>
     <textarea id="outlineText" class="outline-text" rows="5" placeholder="正方形 50×50mm，圆角半径 5mm；距边角 5mm 打 4 个 M3 金属化螺丝孔；USB-C 在右边，泵和传感器接口在下边。"></textarea>
+    <div class="outline-upload-row">
+      <label class="outline-upload-label">或上传 DXF / 板框 JSON
+        <input type="file" id="outlineFile" accept=".dxf,.json">
+      </label>
+      <button class="btn ghost" id="outlineUploadBtn" type="button">上传并预览</button>
+    </div>
     <div class="outline-preview" id="outlinePreview"><div class="empty"><p>解析后在这里预览板框</p></div></div>
     <p class="mcu-modal-error" id="outlineError" hidden></p>
     <div class="outline-actions">

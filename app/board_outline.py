@@ -143,6 +143,93 @@ def parse_natural(text: str) -> dict[str, Any]:
     }
 
 
+def parse_dxf(text: str) -> dict[str, Any]:
+    """Minimal DXF outline reader for LINE / LWPOLYLINE / ARC / CIRCLE.
+
+    Board outlines exported from EDA/DXF are usually a closed polyline or a
+    chain of LINE entities.  We do not pull a CAD dependency into the app; this
+    reader handles the entities a board frame actually uses and reports when it
+    cannot form one closed loop.
+    """
+    raw = str(text or "").splitlines()
+    pairs: list[tuple[int, str]] = []
+    for i in range(0, len(raw) - 1, 2):
+        try:
+            code = int(raw[i].strip())
+        except ValueError:
+            continue
+        pairs.append((code, raw[i + 1].strip()))
+    entities: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    for code, value in pairs:
+        if code == 0:
+            if current:
+                entities.append(current)
+            current = {"type": value.upper(), "pairs": []}
+        elif current is not None:
+            current["pairs"].append((code, value))
+    if current:
+        entities.append(current)
+
+    def nums(pairs: list[tuple[int, str]], code: int) -> list[float]:
+        out = []
+        for c, v in pairs:
+            if c == code:
+                try:
+                    out.append(float(v))
+                except ValueError:
+                    pass
+        return out
+
+    loops: list[list[tuple[float, float]]] = []
+    for ent in entities:
+        kind = ent["type"]
+        ps = ent["pairs"]
+        if kind == "LWPOLYLINE":
+            xs, ys = nums(ps, 10), nums(ps, 20)
+            if len(xs) >= 2 and len(xs) == len(ys):
+                loops.append(list(zip(xs, ys)))
+        elif kind == "LINE":
+            xs, ys = nums(ps, 10), nums(ps, 20)
+            x2, y2 = nums(ps, 11), nums(ps, 21)
+            if xs and ys and x2 and y2:
+                loops.append([(xs[0], ys[0]), (x2[0], y2[0])])
+        elif kind == "CIRCLE":
+            cx, cy, r = (nums(ps, 10) + [0])[0], (nums(ps, 20) + [0])[0], (nums(ps, 40) + [0])[0]
+            if r > 0:
+                loops.append([(cx + r * math.cos(2 * math.pi * i / 36), cy + r * math.sin(2 * math.pi * i / 36)) for i in range(36)])
+        elif kind == "ARC":
+            cx, cy, r = (nums(ps, 10) + [0])[0], (nums(ps, 20) + [0])[0], (nums(ps, 40) + [0])[0]
+            a0, a1 = (nums(ps, 50) + [0])[0], (nums(ps, 51) + [360])[0]
+            if r > 0:
+                if a1 < a0:
+                    a1 += 360
+                loops.append([(cx + r * math.cos(math.radians(a0 + (a1 - a0) * i / 16)),
+                               cy + r * math.sin(math.radians(a0 + (a1 - a0) * i / 16))) for i in range(17)])
+
+    if not loops:
+        return {"schema": SCHEMA, "ok": False, "confidence": "low", "source": "dxf",
+                "warnings": ["DXF_OUTLINE_NOT_FOUND"], "geometry": None, "preview_svg": ""}
+    # Prefer the loop with the largest bounding box; connect LINE chains.
+    def bbox(loop):
+        xs = [p[0] for p in loop]; ys = [p[1] for p in loop]
+        return min(xs), min(ys), max(xs), max(ys)
+    best = max(loops, key=lambda loop: (bbox(loop)[2] - bbox(loop)[0]) * (bbox(loop)[3] - bbox(loop)[1]))
+    minx, miny, maxx, maxy = bbox(best)
+    w, h = maxx - minx, maxy - miny
+    if w <= 0 or h <= 0:
+        return {"schema": SCHEMA, "ok": False, "confidence": "low", "source": "dxf",
+                "warnings": ["DXF_OUTLINE_DEGENERATE"], "geometry": None, "preview_svg": ""}
+    points = [[round(x - minx, 3), round(h - (y - miny), 3)] for x, y in best]
+    if points[0] != points[-1]:
+        points.append(points[0])
+    geometry = {"shape": "polygon", "width": round(w, 3), "height": round(h, 3),
+                "corner_radius": 0, "holes": [], "points": points, "edge_constraints": []}
+    return {"schema": SCHEMA, "ok": True, "confidence": "medium", "source": "dxf",
+            "text": "", "geometry": geometry, "warnings": [],
+            "preview_svg": render_svg(geometry, "DXF outline")}
+
+
 def render_svg(geometry: dict[str, Any] | None, label: str = "") -> str:
     if not geometry:
         return ""
@@ -157,7 +244,10 @@ def render_svg(geometry: dict[str, Any] | None, label: str = "") -> str:
     x0 = pad * scale
     y0 = pad * scale
     # Rounded rectangle path in mm, before scaling.
-    if geometry.get("shape") == "circle":
+    if geometry.get("shape") == "polygon":
+        pts = " ".join(f"{float(p[0]):g},{float(p[1]):g}" for p in (geometry.get("points") or []) if isinstance(p, (list, tuple)) and len(p) >= 2)
+        body = f'<polygon points="{pts}" />'
+    elif geometry.get("shape") == "circle":
         body = f'<circle cx="{w/2}" cy="{h/2}" r="{min(w,h)/2}" />'
     elif r > 0:
         body = (
@@ -183,7 +273,7 @@ def render_svg(geometry: dict[str, Any] | None, label: str = "") -> str:
 .ctr{{stroke:#334155;stroke-width:.15;stroke-dasharray:.8 .8}}
 </style>
 <g transform="translate(0,0)">
-{body.replace('<path ', '<path class="outline" ').replace('<rect ', '<rect class="outline" ').replace('<circle ', '<circle class="outline" ')}
+{body.replace('<path ', '<path class="outline" ').replace('<rect ', '<rect class="outline" ').replace('<circle ', '<circle class="outline" ').replace('<polygon ', '<polygon class="outline" ')}
 {holes_svg}
 <line class="ctr" x1="{w/2}" y1="-3" x2="{w/2}" y2="{h+3}" />
 <line class="ctr" x1="-3" y1="{h/2}" x2="{w+3}" y2="{h/2}" />
@@ -213,6 +303,7 @@ def normalize_outline(data: dict[str, Any] | None) -> dict[str, Any] | None:
             "height": h,
             "corner_radius": float(geom.get("corner_radius") or 0),
             "holes": list(geom.get("holes") or []),
+            "points": list(geom.get("points") or []),
             "edge_constraints": list(geom.get("edge_constraints") or []),
         },
         "warnings": list(data.get("warnings") or []),

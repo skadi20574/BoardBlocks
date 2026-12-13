@@ -1256,6 +1256,41 @@ async def parse_board_outline(project_id: str, data: dict[str, Any]) -> dict[str
     return {"ok": bool(parsed.get("ok")), "board_outline": parsed, "project": _with_runtime(project)}
 
 
+@app.post("/api/projects/{project_id}/board-outline/upload")
+async def upload_board_outline(project_id: str, file: UploadFile = File(...)) -> dict[str, Any]:
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="project not found")
+    name = str(file.filename or "outline.dxf")
+    raw = await file.read()
+    if not raw or len(raw) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=422, detail="板框文件为空或超过 10MB。")
+    suffix = Path(name).suffix.lower()
+    if suffix in {".dxf"}:
+        try:
+            text = raw.decode("utf-8", errors="replace")
+        except Exception:
+            text = raw.decode("latin-1", errors="replace")
+        parsed = board_outline.parse_dxf(text)
+    elif suffix in {".json"}:
+        try:
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"JSON 解析失败：{exc}") from exc
+        parsed = board_outline.normalize_outline(data) or {}
+        parsed = {**parsed, "schema": board_outline.SCHEMA, "source": "upload",
+                  "preview_svg": board_outline.render_svg(parsed.get("geometry"), name)}
+    else:
+        raise HTTPException(status_code=422, detail="目前支持 DXF 或 BoardBlocks 板框 JSON；EDA 工程请先导出 DXF。")
+    parsed["confirmed"] = False
+    parsed["source"] = "upload"
+    parsed["upload_name"] = name
+    project["board_outline"] = parsed
+    _set_outline_artifacts(project, parsed)
+    save_project(project)
+    return {"ok": bool(parsed.get("ok")), "board_outline": parsed, "project": _with_runtime(project)}
+
+
 @app.post("/api/projects/{project_id}/board-outline/confirm")
 async def confirm_board_outline(project_id: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
     project = get_project(project_id)

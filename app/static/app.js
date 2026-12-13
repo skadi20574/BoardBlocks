@@ -894,6 +894,7 @@ function renderMcuModal() {
   });
   $("#mcuUploadBtn")?.addEventListener("click", uploadDatasheet);
   $("#outlineParseBtn")?.addEventListener("click", parseOutline);
+  $("#outlineUploadBtn")?.addEventListener("click", uploadOutline);
   $("#outlineConfirmBtn")?.addEventListener("click", confirmOutline);
   ["mcuMpn", "mcuLcsc", "mcuPackage", "mcuPins"].forEach((id) => {
     $("#" + id)?.addEventListener("input", () => {
@@ -2426,6 +2427,32 @@ function renderOutlinePreview(outline) {
   const confirmed = !!outline?.confirmed;
   $("#outlineConfirmBtn").disabled = !outline?.ok || confirmed;
   $("#outlineConfirmBtn").textContent = confirmed ? "板框已确认" : "确认板框";
+}
+
+async function uploadOutline() {
+  const file = $("#outlineFile")?.files?.[0];
+  if (!file || !state.project) {
+    $("#outlineError").hidden = false;
+    $("#outlineError").textContent = "请选择 DXF 或板框 JSON 文件。";
+    return;
+  }
+  $("#outlineUploadBtn").disabled = true;
+  try {
+    const form = new FormData();
+    form.append("file", file);
+    const res = await fetch(`/api/projects/${encodeURIComponent(state.project.id)}/board-outline/upload`, { method: "POST", body: form });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || data.message || `HTTP ${res.status}`);
+    state.project = data.project || state.project;
+    renderOutlinePreview(data.board_outline || {});
+    $("#outlineError").hidden = true;
+    renderAll();
+  } catch (err) {
+    $("#outlineError").hidden = false;
+    $("#outlineError").textContent = err.message || String(err);
+  } finally {
+    $("#outlineUploadBtn").disabled = false;
+  }
 }
 
 async function parseOutline() {
