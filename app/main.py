@@ -1536,6 +1536,8 @@ async def get_pcb_feasibility(project_id: str) -> dict[str, Any]:
         options,
     )
     project["pcb_feasibility"] = report
+    if project.get("board_outline"):
+        _set_outline_artifacts(project, project["board_outline"])
     _set_feasibility_artifact(project, report)
     save_project(project)
     return {
